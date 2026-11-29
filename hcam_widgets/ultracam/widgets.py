@@ -272,6 +272,7 @@ class InstPars(tk.LabelFrame):
 
         if g.cpars.get("templates_from_server", False):
             xml_string = yield tools.fetchApp(g, app_file)
+            print("fetched template {} from server: {}".format(app_file, xml_string))
             if xml_string is None:
                 g.clog.error(
                     "create_xml: failed to fetch template {} from server".format(

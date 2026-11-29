@@ -22,18 +22,18 @@ from __future__ import print_function, unicode_literals
 
 import logging
 import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
-
 import tkinter as tk
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from tkinter import ttk
-from twisted.internet import tksupport, reactor
+
+from twisted.internet import reactor, tksupport
 
 from hcam_widgets.globals import Container
 from hcam_widgets.ultracam.widgets import (
+    CountsFrame,
+    InstPars,
     InstSetup,
     Observe,
-    InstPars,
-    CountsFrame,
     RunPars,
 )
 from hcam_widgets.widgets import AstroFrame
@@ -170,6 +170,7 @@ def build(root):
         "observers": "",
         "run_type": "data",
         "telins_name": "NTT_CUBE",
+        "templates_from_server": True,
     }
 
     # ---- log text widget -----------------------------------------------------
