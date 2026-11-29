@@ -3,26 +3,29 @@
 ULTRACAM instrument-specific widgets and parameters
 """
 
-from __future__ import print_function, absolute_import, unicode_literals, division
-import six
+from __future__ import absolute_import, division, print_function, unicode_literals
+
+import io
 import math
 import os
-import io
 import xml.etree.ElementTree as ET
+
+import six
 
 # Register the xlink namespace so it is preserved in serialised XML
 ET.register_namespace("xlink", "http://www.w3.org/1999/xlink")
 
 # internal imports
 from twisted.internet.defer import inlineCallbacks
+
 from .. import widgets as w
 from ..tkutils import get_root
-from . import tools
 from . import params as pars
+from . import tools
 
 if not six.PY3:
-    import Tkinter as tk
     import tkFileDialog as fd
+    import Tkinter as tk
 else:
     import tkinter as tk
     import tkinter.filedialog as fd
@@ -1698,6 +1701,8 @@ class PowerOn(w.ActButton):
         g.clog.debug("Power on pressed")
         app = g.cpars.get("power_on_app", "appl1_pon_cfg.xml")
         ok = yield tools.execRemoteApp(g, app)
+        go_ok = yield tools.execCommand(g, "GO")
+        ok = ok and go_ok
         if ok:
             g.clog.info("Powered on SDSU")
             _apply_state(g, "after_power_on")
@@ -1721,6 +1726,8 @@ class PowerOff(w.ActButton):
         g.clog.debug("Power off pressed")
         app = g.cpars.get("power_off_app", "appl2_pof_cfg.xml")
         ok = yield tools.execRemoteApp(g, app)
+        go_ok = yield tools.execCommand(g, "GO")
+        ok = ok and go_ok
         if ok:
             g.clog.info("Powered off SDSU")
             _apply_state(g, "after_power_off")
@@ -1756,6 +1763,8 @@ class SetupAll(w.ActButton):
         ok = yield tools.execRemoteApp(
             g, g.cpars.get("power_on_app", "appl1_pon_cfg.xml")
         )
+        go_ok = yield tools.execCommand(g, "GO")
+        ok = ok and go_ok
         if ok:
             g.clog.info("Initialise complete")
             _apply_state(g, "after_power_on")
