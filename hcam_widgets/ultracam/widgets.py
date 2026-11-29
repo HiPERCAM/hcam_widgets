@@ -251,6 +251,7 @@ class InstPars(tk.LabelFrame):
         app_file, cfg_id = _TEMPLATE_MAP[key]
         return app_file, cfg_id, npairs
 
+    @inlineCallbacks
     def create_xml(self):
         """
         Build an XML application string from the current GUI settings.
@@ -270,7 +271,7 @@ class InstPars(tk.LabelFrame):
             return None
 
         if g.cpars.get("templates_from_server", False):
-            xml_string = tools.fetchApp(g, app_file)
+            xml_string = yield tools.fetchApp(g, app_file)
             if xml_string is None:
                 g.clog.error(
                     "create_xml: failed to fetch template {} from server".format(
@@ -507,6 +508,7 @@ class InstPars(tk.LabelFrame):
         self.check()
         g.clog.info("load_xml: loaded {}".format(os.path.basename(path)))
 
+    @inlineCallbacks
     def save_xml(self, path):
         """
         Save the current GUI settings to an XML application file.
@@ -520,7 +522,7 @@ class InstPars(tk.LabelFrame):
             Destination file path.
         """
         g = get_root(self).globals
-        xml_string = self.create_xml()
+        xml_string = yield self.create_xml()
         if xml_string is None:
             g.clog.error("save_xml: create_xml failed; file not written")
             return
@@ -638,26 +640,58 @@ class InstPars(tk.LabelFrame):
         try:
             xbin = self.wframe.xbin.value()
             ybin = self.wframe.ybin.value()
-            if self.app.value() == 'Windows':
+            if self.app.value() == "Windows":
                 nwin = 2 * self.wframe.npair.value()
-                ret = str(xbin) + ' ' + str(ybin) + ' ' + str(nwin) + '\r\n'
+                ret = str(xbin) + " " + str(ybin) + " " + str(nwin) + "\r\n"
                 for xsl, xsr, ys, nx, ny in self.wframe:
-                    ret += (str(xsl) + ' ' + str(ys) + ' ' + str(nx) + ' ' +
-                            str(ny) + '\r\n')
-                    ret += (str(xsr) + ' ' + str(ys) + ' ' + str(nx) + ' ' +
-                            str(ny) + '\r\n')
-            elif self.app.value() == 'Drift':
-                ret = str(xbin) + ' ' + str(ybin) + ' 2\r\n'
+                    ret += (
+                        str(xsl)
+                        + " "
+                        + str(ys)
+                        + " "
+                        + str(nx)
+                        + " "
+                        + str(ny)
+                        + "\r\n"
+                    )
+                    ret += (
+                        str(xsr)
+                        + " "
+                        + str(ys)
+                        + " "
+                        + str(nx)
+                        + " "
+                        + str(ny)
+                        + "\r\n"
+                    )
+            elif self.app.value() == "Drift":
+                ret = str(xbin) + " " + str(ybin) + " 2\r\n"
                 for xsl, xsr, ys, nx, ny in self.wframe:
-                    ret += (str(xsl) + ' ' + str(ys) + ' ' + str(nx) + ' ' +
-                            str(ny) + '\r\n')
-                    ret += (str(xsr) + ' ' + str(ys) + ' ' + str(nx) + ' ' +
-                            str(ny) + '\r\n')
+                    ret += (
+                        str(xsl)
+                        + " "
+                        + str(ys)
+                        + " "
+                        + str(nx)
+                        + " "
+                        + str(ny)
+                        + "\r\n"
+                    )
+                    ret += (
+                        str(xsr)
+                        + " "
+                        + str(ys)
+                        + " "
+                        + str(nx)
+                        + " "
+                        + str(ny)
+                        + "\r\n"
+                    )
             else:
-                return ''
+                return ""
             return ret
         except Exception:
-            return ''
+            return ""
 
     def timing(self):
         """
@@ -1767,6 +1801,7 @@ class SaveApp(w.ActButton):
     def __init__(self, master, width):
         w.ActButton.__init__(self, master, width, text="Save application")
 
+    @inlineCallbacks
     def act(self):
         g = get_root(self).globals
         path = fd.asksaveasfilename(
@@ -1778,7 +1813,7 @@ class SaveApp(w.ActButton):
             return
         g.clog.info("Saving application to: {}".format(path))
         if g.ipars is not None and hasattr(g.ipars, "save_xml"):
-            g.ipars.save_xml(path)
+            yield g.ipars.save_xml(path)
         else:
             g.clog.warn("save_xml not yet implemented on ipars")
 
@@ -1823,7 +1858,7 @@ class StartRun(w.ActButton):
             g.clog.warn("create_xml not yet implemented on ipars")
             return False
 
-        xml_string = g.ipars.create_xml()
+        xml_string = yield g.ipars.create_xml()
         if xml_string is None:
             g.clog.warn("create_xml returned None; run not started")
             return False
