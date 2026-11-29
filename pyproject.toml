@@ -7,14 +7,12 @@ name = "hcam_widgets"
 version = "2.0.0"
 description = "Common Tkinter widgets for HiPERCAM, ULTRACAM and ULTRASPEC"
 readme = "README.rst"
-license = { text = "MIT" }
 authors = [{ name = "Stuart Littlefair", email = "s.littlefair@shef.ac.uk" }]
 requires-python = ">=3.6"
 keywords = ["hcam_widgets", "hipercam", "ultracam", "ultraspec"]
 classifiers = [
     "Development Status :: 2 - Pre-Alpha",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
     "Natural Language :: English",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.6",
