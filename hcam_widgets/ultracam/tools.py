@@ -325,3 +325,53 @@ def fetchApp(g, name):
 
     g.rlog.info("Application '{}' fetched from server".format(name))
     return xml_string
+
+
+@inlineCallbacks
+def get_run_number(g):
+    """
+    Returns the current run number from the ULTRACAM data server.
+
+    Sends a GET request to ``HTTP_DATA_SERVER/fstatus`` and parses the XML
+    response to extract the integer run number from the ``path`` attribute of
+    the ``<lastfile>`` element (e.g. ``"/data/run002"`` -> ``2``).
+
+    Parameters
+    ----------
+    g : hcam_widgets.globals.Container
+        Container with globals. Required ``cpars`` keys:
+        ``ucam_server_on``, ``http_data_server``.
+
+    Returns
+    -------
+    int or None
+        The run number, or ``None`` on failure.
+    """
+    if not g.cpars.get("ucam_server_on", False):
+        g.clog.warn("get_run_number: ULTRACAM servers are not active")
+        return None
+
+    data_server = g.cpars["http_data_server"].rstrip("/")
+    url = data_server + "/fstatus"
+
+    try:
+        response = yield deferToThread(requests.get, url, timeout=10)
+        xml_string = response.text.strip()
+    except Exception as err:
+        g.clog.warn("get_run_number: connection error - {}".format(err))
+        return None
+
+    try:
+        root = ET.fromstring(xml_string)
+        lastfile = root.find(".//lastfile")
+        if lastfile is None:
+            g.clog.warn("get_run_number: no 'lastfile' element in response")
+            return None
+        path = lastfile.get("path", "")
+        # path looks like "/data/run002"; extract trailing integer
+        run_number = int(path.lstrip("/").split("/")[-1].lstrip("run"))
+    except Exception as err:
+        g.clog.warn("get_run_number: failed to parse response - {}".format(err))
+        return None
+
+    return run_number
