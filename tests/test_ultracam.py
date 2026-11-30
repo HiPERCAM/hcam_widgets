@@ -601,3 +601,109 @@ def test_load_incomplete_file_changes_nothing(gui, tmp_path):
     _set_mode(gui.ipars, "FullFrame", True, False, 0)
     assert gui.ipars.load_xml(str(path)) is False
     assert gui.ipars.app.value() == "FullFrame"
+
+
+# ---------------------------------------------------------------------------
+# InstPars.check, timing and counts
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def count_updates(gui, monkeypatch):
+    """Counts calls to g.count.update."""
+    calls = []
+    real_update = gui.count.update
+
+    def update(*args):
+        calls.append(args)
+        return real_update(*args)
+
+    monkeypatch.setattr(gui.count, "update", update)
+    return calls
+
+
+def test_check_blank_window_field(gui, count_updates):
+    ipars = gui.ipars
+    _set_mode(ipars, "Windows", False, False, 1)
+    count_updates.clear()
+    # blank window fields are allowed while typing; check must not try to
+    # compute the timing with them
+    ipars.wframe.ys[0].set(1)
+    ipars.wframe.ys[0]._value = ""
+    assert ipars.check() is False
+    assert count_updates == []
+
+
+def test_check_updates_counts_when_valid(gui, count_updates):
+    assert gui.ipars.check() is True
+    assert len(count_updates) == 1
+
+
+def test_counts_update_while_frozen(gui, count_updates):
+    gui.ipars.freeze()
+    count_updates.clear()
+    # FloatEntry runs its checker (CountsFrame.checkUpdate) on set()
+    gui.count.mag.set(15.0)
+    assert len(count_updates) == 1
+
+
+def test_expose_widget_runs_check(gui):
+    expose = gui.ipars.expose
+    assert expose.checker == gui.ipars.check
+    assert not expose.blank
+    assert (expose.imin, expose.imax) == (0, 100000)
+
+
+def test_binning_seven_allowed(gui):
+    # check the allowed lists, since ListInt.set stores invalid values anyway
+    assert 7 in gui.ipars.wframe.xbin.allowed
+    assert 7 in gui.ipars.wframe.ybin.allowed
+
+
+@pytest.mark.parametrize(
+    "xbin, ybin, idx",
+    [(1, 1, 0), (2, 1, 1), (1, 3, 1), (4, 4, 2), (1, 6, 2), (7, 1, 3), (8, 8, 3)],
+)
+def test_read_noise_index(xbin, ybin, idx):
+    assert uw._read_noise_index(xbin, ybin) == idx
+
+
+def test_drift_timing_matches_java(gui):
+    """Compare against a direct transcription of the Java drift-mode formula."""
+    from hcam_widgets.ultracam import params as pars
+
+    ipars = gui.ipars
+    _set_mode(ipars, "Drift", False, False, 1)
+    ipars.readSpeed.set("Fast")
+    ipars.expose.set(3)
+    ipars.wframe.xbin.set(2)
+    ipars.wframe.ybin.set(2)
+    # asymmetric windows, so that diffshift is non-zero
+    xsl, xsr, ys, nx, ny = 11, 801, 101, 60, 40
+    for widget, value in zip(
+        (ipars.wframe.xsl[0], ipars.wframe.xsr[0], ipars.wframe.ys[0],
+         ipars.wframe.nx[0], ipars.wframe.ny[0]),
+        (xsl, xsr, ys, nx, ny),
+    ):
+        widget.set(value)
+    assert ipars.check()
+
+    # Udriver.java speed(), "Drift mode" branch
+    expose = 10 * 3 + 5
+    video = pars.CDS_TIME_FBB + pars.SWITCH_TIME
+    nwins = int(((1033.0 / ny) + 1.0) / 2.0)
+    pshift = int(1033.0 - (((2.0 * nwins) - 1.0) * ny))
+    frame_transfer = (ny + ys - 1.0) * pars.VCLOCK_FRAME
+    diff_shift = abs(xsl - 1 - (1024 - xsr - nx + 1))
+    if xsl - 1 > 1024 - xsr - nx + 1:
+        num_hclocks = nx + diff_shift + (1024 - xsr - nx + 1) + 8
+    else:
+        num_hclocks = nx + diff_shift + (xsl - 1) + 8
+    line_read = pars.VCLOCK_STORAGE * 2 + num_hclocks * pars.HCLOCK + (nx // 2 + 2) * video
+    read = (ny // 2) * line_read
+    cycle = (
+        pars.INVERSION_DELAY + pshift * pars.VCLOCK_STORAGE + 100 * expose
+        + frame_transfer + read
+    ) / 1.0e6
+
+    assert ipars.timing()[2] == pytest.approx(cycle)

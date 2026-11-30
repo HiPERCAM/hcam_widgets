@@ -139,6 +139,23 @@ def _to_int(value):
         return int(value, 10)
 
 
+def _read_noise_index(xbin, ybin):
+    """
+    Returns the index into the ``READ_NOISE_*`` arrays, which hold values for
+    1x1, 2x2, 4x4 and 8x8 binning. As in the Java Udriver, the larger of the
+    two binning factors is used: 1 -> 1x1, 2-3 -> 2x2, 4-6 -> 4x4, 7+ -> 8x8.
+    """
+    maxbin = max(xbin, ybin)
+    if maxbin == 1:
+        return 0
+    elif maxbin < 4:
+        return 1
+    elif maxbin < 7:
+        return 2
+    else:
+        return 3
+
+
 def _append_user(root_elem, fields):
     """
     Appends a ``<user>`` element to ``root_elem`` containing one child per
@@ -227,7 +244,7 @@ class InstPars(tk.LabelFrame):
         expose_frame = tk.Frame(lhs)
         expose_frame.grid(row=4, column=1, sticky=tk.W, pady=5)
         # exposure delay (whole ms)
-        self.expose = w.PosInt(expose_frame, 0, None, True, width=6)
+        self.expose = w.RangedInt(expose_frame, 0, 0, 100000, self.check, False, width=6)
         self.expose.pack(side=tk.LEFT)
         # decimal point separator
         tk.Label(expose_frame, text=".").pack(side=tk.LEFT)
@@ -263,8 +280,8 @@ class InstPars(tk.LabelFrame):
         ysmax = (1024, 1024, 1024)
         nx = (50, 50, 50)
         ny = (50, 50, 50)
-        xbfac = (1, 2, 3, 4, 5, 6, 8)
-        ybfac = (1, 2, 3, 4, 5, 6, 8)
+        xbfac = (1, 2, 3, 4, 5, 6, 7, 8)
+        ybfac = (1, 2, 3, 4, 5, 6, 7, 8)
         self.wframe = w.WinPairs(
             rhs,
             xsl,
@@ -774,14 +791,37 @@ class InstPars(tk.LabelFrame):
                           combined freely.
           - Windows     : overscan never allowed; clear only allowed with
                           exactly 1 window pair.
+
+        If the parameters are valid, the timing and count estimates in
+        ``g.count`` are updated, including while frozen during a run.
+
+        Returns True if the parameters are valid.
         """
         g = get_root(self).globals
-        status = True
 
         # While frozen we only validate values; widget states are not touched.
-        if self._frozen:
-            return self.wframe.check() and status
+        if not self._frozen:
+            self._apply_mode_rules()
 
+        status = self.wframe.check()
+        for widget in (self.expose, self.expose_frac, self.nexp, self.nblue):
+            if widget.ok():
+                widget.config(bg=g.COL["main"])
+            else:
+                widget.config(bg=g.COL["error"])
+                status = False
+
+        # Only update timing and SN info once we know the values are usable
+        if status and getattr(g, "count", None) is not None:
+            g.count.update()
+
+        return status
+
+    def _apply_mode_rules(self):
+        """
+        Enables, disables and resets widgets according to the constraints
+        imposed by the selected mode (see :meth:`check`).
+        """
         if self.isDriftMode:
             self.wframe.npair.set(1)
             self.clear.set(0)
@@ -809,16 +849,6 @@ class InstPars(tk.LabelFrame):
                 self.clear.disable()
             else:
                 self.clear.enable()
-
-        if status and hasattr(g, "count"):
-            # if valid, update timing and SN info
-            if hasattr(g.count, "update"):
-                g.count.update()
-            else:
-                print("no count update")
-
-        # check windows
-        return self.wframe.check() and status
 
     def getRtplotWins(self):
         """
@@ -967,7 +997,7 @@ class InstPars(tk.LabelFrame):
             pshift = int(1033 - (2 * nwins - 1) * ny)
 
             frameTransfer = (ny + ys - 1) * pars.VCLOCK_FRAME
-            diffshift = abs(xsl - 1 - (1034 - xsr - nx + 1))
+            diffshift = abs(xsl - 1 - (1024 - xsr - nx + 1))
 
             if xsl - 1 > 1024 - xsr - nx + 1:
                 numHclocks = nx + diffshift + (1024 - xsr - nx + 1) + 8
@@ -1225,8 +1255,10 @@ class CountsFrame(tk.LabelFrame):
     def checkUpdate(self, *args):
         """
         Updates values after first checking instrument parameters are OK.
-        This is not integrated within update to prevent ifinite recursion
-        since update gets called from ipars.
+
+        The update itself is done by ``g.ipars.check()``, which calls
+        :meth:`update` when the instrument parameters are valid. It is not
+        called here as well, to avoid computing everything twice.
         """
         g = get_root(self).globals
         if not self.check():
@@ -1236,6 +1268,8 @@ class CountsFrame(tk.LabelFrame):
         if not g.ipars.check():
             g.clog.error("Current instrument parameters are not valid.")
             return False
+
+        return True
 
     def check(self):
         """
@@ -1345,15 +1379,7 @@ class CountsFrame(tk.LabelFrame):
         # Set the readout speed
         readSpeed = g.ipars.readSpeed.value()
         xbin, ybin = g.ipars.wframe.xbin.value(), g.ipars.wframe.ybin.value()
-        # index for readout noise array
-        if xbin == 1:
-            read_idx = 0
-        elif xbin < 4:
-            read_idx = 1
-        elif xbin < 4:
-            read_idx = 2
-        else:
-            read_idx = 3
+        read_idx = _read_noise_index(xbin, ybin)
 
         # calculate SN info.
         zero, sky, skyTot, gain, read, darkTot = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
