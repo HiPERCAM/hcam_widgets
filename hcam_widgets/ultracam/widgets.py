@@ -1549,7 +1549,7 @@ class InstSetup(tk.LabelFrame):
     # Declarative state machine: maps state name to {button_attr: enabled}
     _STATES = {
         "after_reset_sdsu": dict(
-            resetSDSUHard=True,
+            resetSDSUHard=False,
             resetSDSUSoft=False,
             resetAll=False,
             resetPCI=True,
@@ -1823,19 +1823,24 @@ class Observe(tk.LabelFrame):
         if state not in self._STATES:
             return
 
-        # Track whether starting a run is permitted.
-        # Allowed only after an app has been saved/loaded (after_save_app).
-        # after_runtype_set does not change the permission level.
+        # Track whether the camera is powered on, since a run can only be
+        # started once it is. Any reset or server setup means it has to be
+        # powered on again.
         if state == "after_power_on":
             self._powered_on = True
-        elif state == "after_power_off":
+        elif state in (
+            "after_power_off",
+            "after_reset_sdsu",
+            "after_reset_pci",
+            "after_setup_server",
+        ):
             self._powered_on = False
 
         for attr, enabled in self._STATES[state].items():
             if enabled is None:
                 continue
-            # Don't enable startRun via after_runtype_set unless the instrument
-            # is initialised and an application has been saved.
+            # Don't enable startRun (via after_runtype_set) unless the camera
+            # is powered on.
             if attr == "startRun" and enabled and not self._powered_on:
                 continue
             button = getattr(self, attr)
@@ -1887,8 +1892,8 @@ class ResetSDSUSoft(w.ActButton):
     """
 
     def __init__(self, master, width):
+        # enabled at start-up, like the other SDSU resets (as in the Java Udriver)
         w.ActButton.__init__(self, master, width, text="Reset SDSU (sw)")
-        self.disable()
 
     @inlineCallbacks
     def act(self):
@@ -1909,8 +1914,8 @@ class ResetAll(w.ActButton):
     """
 
     def __init__(self, master, width):
+        # enabled at start-up, like the other SDSU resets (as in the Java Udriver)
         w.ActButton.__init__(self, master, width, text="System reset")
-        self.disable()
 
     @inlineCallbacks
     def act(self):

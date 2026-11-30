@@ -825,3 +825,69 @@ def test_full_frame_ignores_windows(gui):
     ipars.wframe.xbin.set(3)  # the default windows have nx = 50
     assert ipars.check() is True
     assert result(ipars.create_xml()) is not None
+
+
+# ---------------------------------------------------------------------------
+# Button states (InstSetup / Observe)
+# ---------------------------------------------------------------------------
+
+
+def _enabled(button):
+    return str(button["state"]) == "normal"
+
+
+def _select_runtype(g, runtype):
+    g.observe.runType.set(runtype)
+    g.observe.runType.check()
+
+
+def test_initial_setup_buttons(gui):
+    s = gui.setup
+    # as in the Java Udriver: only the SDSU resets (hard, soft, system) at start
+    enabled = {"resetSDSUHard", "resetSDSUSoft", "resetAll", "setupAll"}
+    for name in (
+        "resetSDSUHard", "resetSDSUSoft", "resetAll", "resetPCI", "setupServer",
+        "powerOn", "expertPowerOff", "setupAll", "noddyPowerOff",
+    ):
+        assert _enabled(getattr(s, name)) == (name in enabled), name
+
+
+def test_after_reset_sdsu_only_pci_reset(gui):
+    uw._apply_state(gui, "after_reset_sdsu")
+    s = gui.setup
+    for button in s.expert_buttons:
+        assert _enabled(button) == (button is s.resetPCI)
+
+
+def test_start_enabled_after_power_on_and_runtype(gui):
+    uw._apply_state(gui, "after_power_on")
+    assert not _enabled(gui.observe.startRun)
+    _select_runtype(gui, "data")
+    assert _enabled(gui.observe.startRun)
+
+
+@pytest.mark.parametrize(
+    "state",
+    ["after_reset_sdsu", "after_reset_pci", "after_setup_server", "after_power_off"],
+)
+def test_no_start_after_reset_until_powered_on(gui, state):
+    uw._apply_state(gui, "after_power_on")
+    uw._apply_state(gui, state)
+    _select_runtype(gui, "data")
+    assert not _enabled(gui.observe.startRun)
+
+    uw._apply_state(gui, "after_power_on")
+    _select_runtype(gui, "data")
+    assert _enabled(gui.observe.startRun)
+
+
+def test_system_reset_button_blocks_start(gui, servers):
+    uw._apply_state(gui, "after_power_on")
+    _select_runtype(gui, "data")
+    assert _enabled(gui.observe.startRun)
+
+    assert result(gui.setup.resetAll.act()) is True
+    assert servers.calls == [CAMERA + "exec?SRS"]
+    assert not _enabled(gui.observe.startRun)
+    _select_runtype(gui, "bias")
+    assert not _enabled(gui.observe.startRun)
