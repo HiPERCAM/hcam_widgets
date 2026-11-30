@@ -1400,7 +1400,7 @@ class GuiLogger(Logger, tk.Frame):
             yscrollcommand=scrollbar.set,
         )
         twidget.configure(state=tk.DISABLED)
-        twidget.pack(side=tk.LEFT)
+        twidget.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         scrollbar.config(command=twidget.yview)
 
         # create and add a handler for the GUI
@@ -1437,7 +1437,7 @@ class LabelGuiLogger(Logger, tk.LabelFrame):
             yscrollcommand=scrollbar.set,
         )
         twidget.configure(state=tk.DISABLED)
-        twidget.pack(side=tk.LEFT)
+        twidget.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         scrollbar.config(command=twidget.yview)
 
         # create and add a handler for the GUI
