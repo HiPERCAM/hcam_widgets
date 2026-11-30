@@ -719,6 +719,16 @@ class InstPars(tk.LabelFrame):
             g.clog.error("load_xml: bad parameter value in {}: {}".format(path, exc))
             return False
 
+        # The binning widgets would accept a disallowed value without flagging
+        # it (ListInt.ok() is always True), so check them here
+        for ref, widget in (("X_BIN_FAC", self.wframe.xbin), ("Y_BIN_FAC", self.wframe.ybin)):
+            if ints[ref] not in widget.allowed:
+                g.clog.error(
+                    "load_xml: {} = {} in {} is not one of the allowed "
+                    "binning factors {}".format(ref, ints[ref], path, widget.allowed)
+                )
+                return False
+
         # Set mode widgets
         self.app.set(mode)
         self.clear.set(1 if clear else 0)

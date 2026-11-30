@@ -891,3 +891,20 @@ def test_system_reset_button_blocks_start(gui, servers):
     assert not _enabled(gui.observe.startRun)
     _select_runtype(gui, "bias")
     assert not _enabled(gui.observe.startRun)
+
+
+@pytest.mark.parametrize("ref", ["X_BIN_FAC", "Y_BIN_FAC"])
+def test_load_rejects_disallowed_binning(gui, tmp_path, ref):
+    path = tmp_path / "app.xml"
+    _set_mode(gui.ipars, "Windows", False, False, 1)
+    assert result(gui.ipars.save_xml(str(path))) is True
+    text = path.read_text()
+    start = text.index('ref="{}"'.format(ref))
+    end = text.index("/>", start)
+    path.write_text(text[:start] + 'ref="{}" value="9"'.format(ref) + text[end:])
+
+    _set_mode(gui.ipars, "FullFrame", True, False, 0)
+    assert gui.ipars.load_xml(str(path)) is False
+    assert gui.ipars.app.value() == "FullFrame"  # nothing changed
+    assert gui.ipars.wframe.xbin.value() == 1 and gui.ipars.wframe.ybin.value() == 1
+    assert "allowed binning factors" in gui.clog.messages[-1][1]
