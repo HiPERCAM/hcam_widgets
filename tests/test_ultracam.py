@@ -775,12 +775,25 @@ def test_first_and_third_pairs_overlap(gui):
     assert not _is_error(gui, ipars.wframe.ys[1])
 
 
-def test_pairs_need_not_be_in_order(gui):
-    # Java only forbids overlaps, not descending ystart
+def test_pairs_must_be_in_order(gui):
     ipars = gui.ipars
     _set_mode(ipars, "Windows", False, False, 2)
     _set_pairs(ipars.wframe, [(101, 601, 501, 50, 50), (101, 601, 1, 50, 50)])
-    assert ipars.check() is True
+    assert ipars.check() is False
+    assert _is_error(gui, ipars.wframe.ys[1])
+
+
+def test_third_pair_below_second(gui):
+    # pair 3 is clear of pair 1 but lies below pair 2
+    ipars = gui.ipars
+    _set_mode(ipars, "Windows", False, False, 3)
+    _set_pairs(
+        ipars.wframe,
+        [(101, 601, 1, 50, 50), (101, 601, 401, 50, 50), (101, 601, 201, 50, 50)],
+    )
+    assert ipars.check() is False
+    assert _is_error(gui, ipars.wframe.ys[2])
+    assert not _is_error(gui, ipars.wframe.ys[1])
 
 
 def test_touching_pairs_do_not_overlap(gui):

@@ -529,7 +529,8 @@ class UcamWinPairs(w.WinPairs):
 
     - windows are synchronised relative to the boundary between columns
       (and rows) 512 and 513, rather than to pixel 1;
-    - no pair may overlap any other pair in y.
+    - pairs must be in ascending order in y without overlapping, i.e. pair 1
+      lies wholly below pair 2, which lies wholly below pair 3.
     """
 
     def _is_synced(self, xsl, xsr, ys, xbin, ybin):
@@ -548,14 +549,16 @@ class UcamWinPairs(w.WinPairs):
         )
 
     def _overlapping_pairs(self, npair):
+        """
+        Returns the indices of pairs which do not start above the end of the
+        previous pair. Since the pairs must then be in ascending order, this
+        also rules out any overlap between non-adjacent pairs.
+        """
         bad = []
         for i in range(1, npair):
-            ys_i, ny_i = self.ys[i].value(), self.ny[i].value()
-            for j in range(i):
-                ys_j, ny_j = self.ys[j].value(), self.ny[j].value()
-                if ys_i < ys_j + ny_j and ys_i + ny_i > ys_j:
-                    bad.append(i)
-                    break
+            ys_prev, ny_prev = self.ys[i - 1].value(), self.ny[i - 1].value()
+            if self.ys[i].value() < ys_prev + ny_prev:
+                bad.append(i)
         return bad
 
 
