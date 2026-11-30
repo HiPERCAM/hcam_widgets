@@ -818,7 +818,7 @@ class InstPars(tk.LabelFrame):
         return fields
 
     @inlineCallbacks
-    def create_xml(self, posting=False):
+    def create_xml(self, posting=False, extra_user=None):
         """
         Build an XML application string from the current GUI settings.
 
@@ -837,6 +837,10 @@ class InstPars(tk.LabelFrame):
         posting : bool
             True if the application is about to be posted to the servers,
             rather than saved to disk.
+        extra_user : dict, optional
+            Extra ``<user>`` fields, as ``{tag: value}``. These are written
+            after the GUI and carried-over fields. If one has the same tag as
+            one of those, its value replaces theirs.
 
         Returns ``None`` on failure (error is logged to ``g.clog``).
         """
@@ -916,12 +920,14 @@ class InstPars(tk.LabelFrame):
         # Build the <user> metadata block, replacing any in the template
         for old_user in root_elem.findall("user"):
             root_elem.remove(old_user)
-        fields = self._gui_user_fields(g)
-        fields.extend(self._extra_user.items())
+        fields = dict(self._gui_user_fields(g))
+        fields.update(self._extra_user)
+        if extra_user:
+            fields.update(extra_user)
         if posting:
             posting_fields = yield self._posting_user_fields(g)
-            fields.extend(posting_fields)
-        _append_user(root_elem, fields)
+            fields.update(posting_fields)
+        _append_user(root_elem, fields.items())
 
         # Serialise
         buf = io.BytesIO()
@@ -1106,7 +1112,7 @@ class InstPars(tk.LabelFrame):
                         choice.set(name)
 
     @inlineCallbacks
-    def save_xml(self, path):
+    def save_xml(self, path, extra_user=None):
         """
         Save the current GUI settings to an XML application file.
 
@@ -1117,6 +1123,8 @@ class InstPars(tk.LabelFrame):
         ----------
         path : str
             Destination file path.
+        extra_user : dict, optional
+            Extra ``<user>`` fields, passed to :meth:`create_xml`.
 
         Returns
         -------
@@ -1124,7 +1132,7 @@ class InstPars(tk.LabelFrame):
             True if the file was written.
         """
         g = get_root(self).globals
-        xml_string = yield self.create_xml()
+        xml_string = yield self.create_xml(extra_user=extra_user)
         if xml_string is None:
             g.clog.error("save_xml: create_xml failed; file not written")
             return False

@@ -591,6 +591,28 @@ def test_load_keeps_extra_user_fields(gui, tmp_path):
     assert fields["SlidePos"] == "1100.5"  # regenerated, not the stale value
 
 
+def test_extra_user_fields(gui, tmp_path):
+    gui.rpars.target.set("WD1145")
+    gui.observe.runType.set("data")
+    extra = {"TARG_RA": "11:48:33.59", "PA": "30.5", "target": "SS Cyg"}
+
+    path = tmp_path / "app.xml"
+    assert result(gui.ipars.save_xml(str(path), extra_user=extra)) is True
+    fields = _parse(path.read_text())[2]
+    tags = [tag for tag, _ in fields]
+
+    # replacing a GUI field keeps its position and doesn't repeat the tag
+    assert tags.count("target") == 1
+    assert tags[0] == "target"
+    assert tags[-2:] == ["TARG_RA", "PA"]
+    assert dict(fields)["target"] == "SS Cyg"
+    assert dict(fields)["PA"] == "30.5"
+
+    # the extra fields are used for that save only
+    fields = dict(_parse(result(gui.ipars.create_xml()))[2])
+    assert fields["target"] == "WD1145"
+    assert "TARG_RA" not in fields
+
 def test_load_incomplete_file_changes_nothing(gui, tmp_path):
     path = tmp_path / "app.xml"
     _set_mode(gui.ipars, "Drift", False, False, 1)
