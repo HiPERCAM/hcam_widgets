@@ -1223,3 +1223,50 @@ def test_power_on_run_number_timeout(gui, servers, clock):
     assert _status_polls(servers) == 5
     assert FSTATUS not in servers.calls
     assert gui.observe.run_number() is None
+
+
+# ---------------------------------------------------------------------------
+# Windows sent to rtplot
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "oscan, expected",
+    [
+        (False, "2 3 2\r\n1   1 512 1024\r\n513 1 512 1024\r\n"),
+        (True, "2 3 2\r\n1   1 520 1032\r\n513 1 520 1032\r\n"),
+    ],
+)
+def test_rtplot_full_frame(gui, oscan, expected):
+    # the strings sent by the Java Udriver
+    _set_mode(gui.ipars, "FullFrame", True, oscan, 0)
+    gui.ipars.wframe.xbin.set(2)
+    gui.ipars.wframe.ybin.set(3)
+    assert gui.ipars.getRtplotWins() == expected
+
+
+def test_rtplot_windows(gui):
+    ipars = gui.ipars
+    _set_mode(ipars, "Windows", False, False, 2)
+    _set_pairs(ipars.wframe, [(11, 601, 21, 40, 60), (101, 701, 301, 20, 30)])
+    assert ipars.getRtplotWins() == (
+        "1 1 4\r\n"
+        "11 21 40 60\r\n601 21 40 60\r\n"
+        "101 301 20 30\r\n701 301 20 30\r\n"
+    )
+
+
+def test_rtplot_drift(gui):
+    ipars = gui.ipars
+    _set_mode(ipars, "Drift", False, False, 1)
+    _set_pairs(ipars.wframe, [(11, 601, 21, 40, 60)])
+    # only ever one pair in drift mode, even if npair was set otherwise
+    ipars.wframe.npair.set(2)
+    assert ipars.getRtplotWins() == "1 1 2\r\n11 21 40 60\r\n601 21 40 60\r\n"
+
+
+def test_rtplot_blank_value(gui):
+    ipars = gui.ipars
+    _set_mode(ipars, "Windows", False, False, 1)
+    ipars.wframe.nx[0]._value = ""
+    assert ipars.getRtplotWins() == ""

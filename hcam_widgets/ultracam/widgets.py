@@ -1244,67 +1244,43 @@ class InstPars(tk.LabelFrame):
 
     def getRtplotWins(self):
         """
-        Returns a string suitable to sending off to rtplot when
-        it asks for window parameters. Returns null string '' if
-        the windows are not OK. This operates on the basis of
-        trying to send something back, even if it might not be
-        OK as a window setup. Note that we have to take care
-        here not to update any GUI components because this is
-        called outside of the main thread.
+        Returns a string suitable to sending off to rtplot when it asks for
+        window parameters, in the same format as the Java Udriver: a line
+        with the binning factors and number of windows, then one line per
+        window giving its lower-left x and y and its unbinned size, e.g.::
+
+            2 2 2
+            1   1 512 1024
+            513 1 512 1024
+
+        In the full frame modes the two halves of the chip read out by each
+        output are sent (520 x 1032 each with overscan).
+
+        This operates on the basis of trying to send something back, even if
+        it might not be OK as a window setup; a null string '' is returned
+        only if a value is missing. Note that we have to take care here not
+        to update any GUI components because this is called outside of the
+        main thread.
         """
         try:
             xbin = self.wframe.xbin.value()
             ybin = self.wframe.ybin.value()
-            if self.app.value() == "Windows":
-                nwin = 2 * self.wframe.npair.value()
-                ret = str(xbin) + " " + str(ybin) + " " + str(nwin) + "\r\n"
-                for xsl, xsr, ys, nx, ny in self.wframe:
-                    ret += (
-                        str(xsl)
-                        + " "
-                        + str(ys)
-                        + " "
-                        + str(nx)
-                        + " "
-                        + str(ny)
-                        + "\r\n"
-                    )
-                    ret += (
-                        str(xsr)
-                        + " "
-                        + str(ys)
-                        + " "
-                        + str(nx)
-                        + " "
-                        + str(ny)
-                        + "\r\n"
-                    )
-            elif self.app.value() == "Drift":
-                ret = str(xbin) + " " + str(ybin) + " 2\r\n"
-                for xsl, xsr, ys, nx, ny in self.wframe:
-                    ret += (
-                        str(xsl)
-                        + " "
-                        + str(ys)
-                        + " "
-                        + str(nx)
-                        + " "
-                        + str(ny)
-                        + "\r\n"
-                    )
-                    ret += (
-                        str(xsr)
-                        + " "
-                        + str(ys)
-                        + " "
-                        + str(nx)
-                        + " "
-                        + str(ny)
-                        + "\r\n"
-                    )
+            if self.isFF:
+                if self.oscan():
+                    wins = ["1   1 520 1032", "513 1 520 1032"]
+                else:
+                    wins = ["1   1 512 1024", "513 1 512 1024"]
             else:
-                return ""
-            return ret
+                npairs = 1 if self.isDriftMode else self.wframe.npair.value()
+                wins = []
+                for n in range(npairs):
+                    xsl, xsr, ys, nx, ny = self.wframe.params(n)
+                    if None in (xsl, xsr, ys, nx, ny):
+                        return ""
+                    wins.append("{} {} {} {}".format(xsl, ys, nx, ny))
+                    wins.append("{} {} {} {}".format(xsr, ys, nx, ny))
+            lines = ["{} {} {}".format(xbin, ybin, len(wins))] + wins
+            return "".join(line + "\r\n" for line in lines)
         except Exception:
             return ""
 
