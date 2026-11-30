@@ -1,0 +1,603 @@
+"""
+Automated tests for the ULTRACAM server tools and button sequences.
+
+The server calls in ``hcam_widgets.ultracam.tools`` run through
+``deferToThread``; here that is replaced by a synchronous call so the
+``inlineCallbacks`` functions complete immediately without a reactor, and
+``requests`` is replaced by a fake that records every URL and replies with
+canned XML.
+
+Run with::
+
+    conda activate py313
+    pytest tests/test_ultracam.py
+"""
+
+from types import SimpleNamespace
+
+import pytest
+from twisted.internet import defer
+
+from hcam_widgets.ultracam import tools
+from hcam_widgets.ultracam import widgets as uw
+
+CAMERA_OK = (
+    "<response><source>Camera server</source>"
+    '<status software="OK" camera="OK"/></response>'
+)
+DATA_OK = (
+    "<response><source>Filesave data handler</source>"
+    '<status software="OK"/></response>'
+)
+CAMERA_BAD = (
+    "<response><source>Camera server</source>"
+    '<status software="OK" camera="ERROR"/></response>'
+)
+
+CAMERA = "http://camera:9980/"
+DATA = "http://data:9981/"
+
+
+# ---------------------------------------------------------------------------
+# Fixtures and helpers
+# ---------------------------------------------------------------------------
+
+
+class _Log:
+    """Logger stand-in that records messages."""
+
+    def __init__(self):
+        self.messages = []
+
+    def _add(self, level, msg):
+        self.messages.append((level, msg))
+
+    def debug(self, msg):
+        self._add("debug", msg)
+
+    def info(self, msg):
+        self._add("info", msg)
+
+    def warn(self, msg):
+        self._add("warn", msg)
+
+    def error(self, msg):
+        self._add("error", msg)
+
+
+class FakeServers:
+    """
+    Records GET/POST URLs and replies with OK XML for the server that was
+    contacted. ``fail_on`` is a set of URLs which get a 'not OK' reply.
+    """
+
+    def __init__(self, fail_on=(), replies=None):
+        self.calls = []
+        self.fail_on = set(fail_on)
+        self.replies = replies or {}
+
+    def _reply(self, url):
+        self.calls.append(url)
+        if url in self.replies:
+            text = self.replies[url]
+        elif url in self.fail_on:
+            text = CAMERA_BAD
+        elif url.startswith(CAMERA):
+            text = CAMERA_OK
+        else:
+            text = DATA_OK
+        return SimpleNamespace(text=text, raise_for_status=lambda: None)
+
+    def get(self, url, **kwargs):
+        return self._reply(url)
+
+    def post(self, url, **kwargs):
+        return self._reply(url)
+
+
+def _sync_defer_to_thread(f, *args, **kwargs):
+    try:
+        return defer.succeed(f(*args, **kwargs))
+    except Exception:
+        return defer.fail()
+
+
+def result(d):
+    """Return the result of an already-fired Deferred."""
+    out = []
+    d.addBoth(out.append)
+    assert out, "Deferred did not fire synchronously"
+    if hasattr(out[0], "raiseException"):
+        out[0].raiseException()
+    return out[0]
+
+
+@pytest.fixture
+def g():
+    return SimpleNamespace(
+        cpars={
+            "ucam_server_on": True,
+            "http_camera_server": CAMERA,
+            "http_data_server": DATA,
+            "http_path_exec": "exec",
+            "http_path_config": "config",
+            "telins_name": "NTT_CUBE",
+            "power_on_app": "appl1_pon_cfg.xml",
+            "power_off_app": "appl2_pof_cfg.xml",
+            "expert_level": 0,
+        },
+        clog=_Log(),
+        rlog=_Log(),
+    )
+
+
+@pytest.fixture
+def servers(monkeypatch):
+    fake = FakeServers()
+    monkeypatch.setattr(tools, "requests", fake)
+    monkeypatch.setattr(tools, "deferToThread", _sync_defer_to_thread)
+    return fake
+
+
+@pytest.fixture
+def press(monkeypatch, g):
+    """Return a function which 'presses' a button class against ``g``."""
+    monkeypatch.setattr(uw, "get_root", lambda widget: SimpleNamespace(globals=g))
+
+    def _press(button_class):
+        return result(button_class.act(SimpleNamespace()))
+
+    return _press
+
+
+# ---------------------------------------------------------------------------
+# tools
+# ---------------------------------------------------------------------------
+
+
+def test_isResponseOK():
+    assert tools.isResponseOK(CAMERA_OK) == (True, "")
+    assert tools.isResponseOK(DATA_OK) == (True, "")
+    assert not tools.isResponseOK(CAMERA_BAD)[0]
+    assert not tools.isResponseOK("not xml")[0]
+    assert not tools.isResponseOK(
+        "<r><source>Other</source><status software='OK'/></r>"
+    )[0]
+
+
+@pytest.mark.parametrize(
+    "telins_name, app",
+    [("WHT", "wht.xml"), ("NTT_CUBE", "ntt.xml"), ("NTT", "ntt.xml"),
+     ("VLT", "vlt.xml"), ("ESO3.6", "eso3.6.xml")],
+)
+def test_telescopeApp(g, telins_name, app):
+    g.cpars["telins_name"] = telins_name
+    assert tools.telescopeApp(g) == app
+
+
+def test_telescopeApp_unknown(g):
+    g.cpars["telins_name"] = "GTC"
+    assert tools.telescopeApp(g) is None
+    assert g.clog.messages[-1][0] == "error"
+
+
+def test_setupServers_order(g, servers):
+    assert result(tools.setupServers(g)) is True
+    assert servers.calls == [
+        CAMERA + "config?ntt.xml",
+        CAMERA + "config?ultracam.xml",
+        DATA + "config?ntt.xml",
+        DATA + "config?ultracam.xml",
+    ]
+
+
+def test_setupServers_stops_on_failure(g, servers):
+    servers.fail_on.add(CAMERA + "config?ultracam.xml")
+    assert result(tools.setupServers(g)) is False
+    assert servers.calls == [
+        CAMERA + "config?ntt.xml",
+        CAMERA + "config?ultracam.xml",
+    ]
+
+
+def test_setupServers_unknown_telescope(g, servers):
+    g.cpars["telins_name"] = "TNT"
+    assert result(tools.setupServers(g)) is False
+    assert servers.calls == []
+
+
+def test_setupServers_servers_off(g, servers):
+    g.cpars["ucam_server_on"] = False
+    assert result(tools.setupServers(g)) is False
+    assert servers.calls == []
+
+
+def test_execRemoteAppAndGo(g, servers):
+    assert result(tools.execRemoteAppAndGo(g, "appl1_pon_cfg.xml")) is True
+    assert servers.calls == [
+        CAMERA + "config?appl1_pon_cfg.xml",
+        DATA + "config?appl1_pon_cfg.xml",
+        CAMERA + "exec?GO",
+    ]
+
+
+def test_execRemoteAppAndGo_no_go_on_failure(g, servers):
+    servers.fail_on.add(DATA + "config?appl1_pon_cfg.xml")
+    assert result(tools.execRemoteAppAndGo(g, "appl1_pon_cfg.xml")) is False
+    assert CAMERA + "exec?GO" not in servers.calls
+
+
+def test_execRemoteApp_connection_error(g, servers, monkeypatch):
+    def boom(url, **kwargs):
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(servers, "get", boom)
+    assert result(tools.execRemoteApp(g, "x.xml")) is False
+
+
+@pytest.mark.parametrize(
+    "path, number",
+    [("/data/run002", 2), ("/data/2024-01-01/run123", 123), ("run7", 7)],
+)
+def test_get_run_number(g, servers, path, number):
+    servers.replies[DATA + "fstatus"] = '<fstatus><lastfile path="{}"/></fstatus>'.format(
+        path
+    )
+    assert result(tools.get_run_number(g)) == number
+
+
+def test_get_run_number_bad_path(g, servers):
+    servers.replies[DATA + "fstatus"] = '<fstatus><lastfile path="/data/"/></fstatus>'
+    assert result(tools.get_run_number(g)) is None
+
+
+# ---------------------------------------------------------------------------
+# Button sequences
+# ---------------------------------------------------------------------------
+
+
+def test_stop_run_sends_ex0(servers, press):
+    assert press(uw.StopRun) is True
+    assert servers.calls == [CAMERA + "exec?EX,0"]
+
+
+def test_power_on_no_go_on_failure(servers, press):
+    servers.fail_on.add(CAMERA + "config?appl1_pon_cfg.xml")
+    assert press(uw.PowerOn) is False
+    assert servers.calls == [CAMERA + "config?appl1_pon_cfg.xml"]
+
+
+def test_power_off(servers, press):
+    assert press(uw.PowerOff) is True
+    assert servers.calls == [
+        CAMERA + "config?appl2_pof_cfg.xml",
+        DATA + "config?appl2_pof_cfg.xml",
+        CAMERA + "exec?GO",
+    ]
+
+
+def test_setup_all(servers, press):
+    assert press(uw.SetupAll) is True
+    assert servers.calls == [
+        CAMERA + "exec?SRS",
+        CAMERA + "config?ntt.xml",
+        CAMERA + "config?ultracam.xml",
+        DATA + "config?ntt.xml",
+        DATA + "config?ultracam.xml",
+        CAMERA + "config?appl1_pon_cfg.xml",
+        DATA + "config?appl1_pon_cfg.xml",
+        CAMERA + "exec?GO",
+    ]
+
+
+def test_setup_all_stops_on_power_on_failure(servers, press):
+    servers.fail_on.add(DATA + "config?appl1_pon_cfg.xml")
+    assert press(uw.SetupAll) is False
+    assert CAMERA + "exec?GO" not in servers.calls
+
+
+# ---------------------------------------------------------------------------
+# Parsers for the posting-time <user> fields
+# ---------------------------------------------------------------------------
+
+READBACK_XML = '<response><command_status readback="0x1fe"/></response>'
+TEMPERATURES = "{:<16}-100.1\n{:<18}-90.2\n{:<17}-80.3".format("Red", "Green", "Blue")
+SLIDE = "slide status, position, 1100.5\n"
+
+
+def test_parseReadback():
+    assert tools._parseReadback(READBACK_XML) == 0x1FE
+    assert tools._parseReadback('<command_status ReadBack="ff"/>') == 255
+    assert tools._parseReadback("<response/>") is None
+    assert tools._parseReadback("garbage") is None
+
+
+def test_parseTemperatures():
+    assert tools._parseTemperatures(TEMPERATURES) == {
+        "RedTempData": "-100.1",
+        "GreenTempData": "-90.2",
+        "BlueTempData": "-80.3",
+    }
+    assert tools._parseTemperatures("Red only") is None
+
+
+def test_parseSlidePosition():
+    assert tools._parseSlidePosition(SLIDE) == "1100.5"
+    assert tools._parseSlidePosition("no commas") is None
+
+
+def test_readServerVersion_cached(g, servers):
+    servers.replies[CAMERA + "exec?RM,X,0x80"] = READBACK_XML
+    assert result(tools.readServerVersion(g)) == 0x1FE
+    assert result(tools.readServerVersion(g)) == 0x1FE
+    assert servers.calls == [CAMERA + "exec?RM,X,0x80"]
+
+
+def test_readServerVersion_failure_not_cached(g, servers):
+    servers.replies[CAMERA + "exec?RM,X,0x80"] = CAMERA_OK
+    assert result(tools.readServerVersion(g)) is None
+    assert getattr(g, "ucam_server_version", None) is None
+
+
+# ---------------------------------------------------------------------------
+# InstPars: XML creation and loading (needs a display)
+# ---------------------------------------------------------------------------
+
+TEMP_URL = "http://imedia/temperature"
+SLIDE_URL = "http://imedia/slide"
+
+
+@pytest.fixture
+def gui(monkeypatch, servers):
+    """
+    Builds the ULTRACAM panels on a hidden Tk root. Returns the globals.
+    Server calls go to the ``servers`` fake.
+    """
+    tk = pytest.importorskip("tkinter")
+    from hcam_widgets.globals import Container
+
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("no display available")
+    root.withdraw()
+
+    g = Container()
+    root.globals = g
+    g.cpars = {
+        "ucam_server_on": True,
+        "http_camera_server": CAMERA,
+        "http_data_server": DATA,
+        "expert_level": 0,
+        "telins_name": "NTT_CUBE",
+        "templates_from_server": False,
+        "ccd_temperature_url": TEMP_URL,
+        "slide_position_url": SLIDE_URL,
+    }
+    g.clog = _Log()
+    g.rlog = _Log()
+    g.setup = uw.InstSetup(root)
+    g.observe = uw.Observe(root)
+    g.ipars = uw.InstPars(root)
+    g.rpars = uw.RunPars(root)
+    g.count = uw.CountsFrame(root)
+
+    servers.replies[CAMERA + "exec?RM,X,0x80"] = READBACK_XML
+    servers.replies[TEMP_URL] = TEMPERATURES
+    servers.replies[SLIDE_URL] = SLIDE
+
+    yield g
+    root.destroy()
+
+
+def _set_mode(ipars, mode, clear, oscan, npairs):
+    ipars.app.set(mode)
+    ipars.clear.set(int(clear))
+    ipars.oscan.set(int(oscan))
+    if mode != "FullFrame":
+        ipars.wframe.npair.set(npairs)
+    ipars.check()
+
+
+def _parse(xml_string):
+    import xml.etree.ElementTree as ET
+
+    root = ET.fromstring(xml_string)
+    params = {e.get("ref"): e.get("value") for e in root.iter("set_parameter")}
+    user = root.find("user")
+    fields = [] if user is None else [(c.tag, c.text or "") for c in user]
+    href = next(root.iter("executablecode")).get(
+        "{http://www.w3.org/1999/xlink}href"
+    )
+    return href, params, fields
+
+
+@pytest.mark.parametrize("key", sorted(uw._TEMPLATE_MAP))
+def test_create_xml_every_mode(gui, key):
+    ipars = gui.ipars
+    _set_mode(ipars, *key)
+    assert ipars._which_template()[1] == uw._TEMPLATE_MAP[key][1]
+
+    xml_string = result(ipars.create_xml())
+    assert xml_string is not None, gui.clog.messages
+    href, params, fields = _parse(xml_string)
+    assert href == uw._TEMPLATE_MAP[key][1]
+    assert params["NO_EXPOSURES"] == "-1"
+    assert params["EXPOSE_TIME"] == "5"
+    npairs = key[3]
+    for n in range(npairs):
+        xsl, xsr, ys, nx, ny = ipars.wframe.params(n)
+        assert params["X{}L_START".format(n + 1)] == str(xsl)
+        assert params["Y{}_SIZE".format(n + 1)] == str(ny)
+    # not posting, so no posting-time fields
+    assert [tag for tag, _ in fields] == list(uw._MANAGED_USER_FIELDS)
+
+
+def test_ff_overscan_without_clear(gui):
+    ipars = gui.ipars
+    _set_mode(ipars, "FullFrame", False, True, 0)
+    # check() must not force overscan off
+    assert ipars.oscan() == 1
+    assert ipars._which_template()[0] == "appl10_frameover_mindead_app.xml"
+    t_noclear = ipars.timing()
+    ipars.clear.set(1)
+    t_clear = ipars.timing()
+    # no clear: shorter cycle, higher duty cycle
+    assert t_noclear[2] < t_clear[2]
+    assert t_noclear[3] > t_clear[3]
+
+
+@pytest.mark.parametrize("key", sorted(uw._TEMPLATE_MAP))
+def test_timing_every_mode(gui, key):
+    _set_mode(gui.ipars, *key)
+    exposure, dead, cycle, duty, rate = gui.ipars.timing()
+    assert cycle > 0 and 0 < duty <= 100
+
+
+def test_create_xml_refuses_invalid_windows(gui):
+    ipars = gui.ipars
+    _set_mode(ipars, "Windows", False, False, 1)
+    ipars.wframe.xbin.set(2)
+    ipars.wframe.nx[0].set(51)  # not a multiple of xbin
+    assert result(ipars.create_xml()) is None
+
+
+@pytest.mark.parametrize("level, expected", [(0, "5"), (1, "1")])
+def test_minimum_exposure(gui, level, expected):
+    gui.cpars["expert_level"] = level
+    gui.ipars.expose.set(0)
+    gui.ipars.expose_frac.set(1)
+    _, params, _ = _parse(result(gui.ipars.create_xml()))
+    assert params["EXPOSE_TIME"] == expected
+
+
+def test_user_fields_calibration(gui):
+    gui.rpars.target.set("WD1145")
+    gui.rpars.prog_id.set("P1")
+    gui.rpars.pi.set("Someone")
+    gui.observe.runType.set("bias")
+    fields = dict(_parse(result(gui.ipars.create_xml()))[2])
+    assert fields["target"] == "Bias"
+    assert fields["ID"] == fields["PI"] == "Calib"
+    assert fields["flags"] == "bias"
+
+
+def test_user_fields_acquisition(gui):
+    gui.rpars.target.set("WD1145")
+    gui.rpars.prog_id.set("P1")
+    gui.observe.runType.set("acquisition")
+    fields = dict(_parse(result(gui.ipars.create_xml()))[2])
+    assert fields["target"] == "WD1145"
+    assert fields["ID"] == "P1"
+    assert fields["flags"] == "data caution"
+
+
+def test_posting_fields(gui, servers):
+    _, _, fields = _parse(result(gui.ipars.create_xml(posting=True)))
+    fields = dict(fields)
+    assert fields["revision"] == str(0x1FE)
+    assert fields["RedTempData"] == "-100.1"
+    assert fields["BlueTempData"] == "-80.3"
+    assert fields["SlidePos"] == "1100.5"
+
+    # version is only read once per session
+    result(gui.ipars.create_xml(posting=True))
+    assert servers.calls.count(CAMERA + "exec?RM,X,0x80") == 1
+
+
+def test_posting_fallbacks(gui, servers, monkeypatch):
+    servers.replies[CAMERA + "exec?RM,X,0x80"] = CAMERA_OK  # no readback
+    real_get = servers.get
+
+    def get(url, **kwargs):
+        if url in (TEMP_URL, SLIDE_URL):
+            raise OSError("no route to host")
+        return real_get(url, **kwargs)
+
+    monkeypatch.setattr(servers, "get", get)
+    xml_string = result(gui.ipars.create_xml(posting=True))
+    assert xml_string is not None
+    fields = dict(_parse(xml_string)[2])
+    assert fields["revision"] == "0"
+    assert "RedTempData" not in fields and "SlidePos" not in fields
+
+
+def test_round_trip(gui, tmp_path):
+    ipars = gui.ipars
+    gui.cpars["expert_level"] = 1
+    _set_mode(ipars, "Windows", False, False, 2)
+    ipars.wframe.xbin.set(2)
+    ipars.wframe.ybin.set(2)
+    for n, (xsl, xsr, ys, nx, ny) in enumerate(
+        [(11, 601, 21, 40, 60), (101, 701, 301, 20, 30)]
+    ):
+        ipars.wframe.xsl[n].set(xsl)
+        ipars.wframe.xsr[n].set(xsr)
+        ipars.wframe.ys[n].set(ys)
+        ipars.wframe.nx[n].set(nx)
+        ipars.wframe.ny[n].set(ny)
+    ipars.readSpeed.set("Turbo")
+    ipars.expose.set(12)
+    ipars.expose_frac.set(3)
+    ipars.nexp.set(25)
+    ipars.nblue.set(4)
+    gui.rpars.target.set("WD1145")
+    gui.rpars.prog_id.set("P1")
+    gui.rpars.pi.set("PI name")
+    gui.rpars.observers.set("Obs")
+    gui.observe.runType.set("technical")
+
+    path = tmp_path / "app.xml"
+    assert result(ipars.save_xml(str(path))) is True
+    expected = ipars._current_params(2)
+
+    # change everything, then load it back
+    _set_mode(ipars, "FullFrame", True, False, 0)
+    ipars.nexp.set(-1)
+    gui.rpars.target.set("")
+    gui.observe.runType.set("bias")
+    assert ipars.load_xml(str(path)) is True
+
+    assert ipars.app.value() == "Windows"
+    assert ipars.wframe.npair.value() == 2
+    assert ipars._current_params(2) == expected
+    assert gui.rpars.target.value() == "WD1145"
+    assert gui.rpars.observers.value() == "Obs"
+    # the run type is never restored from a file
+    assert gui.observe.runType() == "bias"
+
+
+def test_load_keeps_extra_user_fields(gui, tmp_path):
+    path = tmp_path / "app.xml"
+    assert result(gui.ipars.save_xml(str(path))) is True
+    text = path.read_text()
+    extra = (
+        "<user><target>T</target><flags>data caution</flags>"
+        "<Magnitude>16.2</Magnitude><SlidePos>stale</SlidePos></user>"
+    )
+    text = text[: text.index("<user")] + extra + "</configure>"
+    path.write_text(text)
+
+    # powered on but no run type chosen: Start must stay disabled after loading
+    gui.observe.apply_state("after_power_on")
+    assert gui.ipars.load_xml(str(path)) is True
+    assert gui.rpars.target.value() == "T"
+    assert gui.rpars.prog_id.value() == ""  # missing fields are blanked
+    assert gui.observe.runType() == ""
+    assert str(gui.observe.startRun["state"]) == "disabled"
+
+    fields = dict(_parse(result(gui.ipars.create_xml(posting=True)))[2])
+    assert fields["Magnitude"] == "16.2"
+    assert fields["SlidePos"] == "1100.5"  # regenerated, not the stale value
+
+
+def test_load_incomplete_file_changes_nothing(gui, tmp_path):
+    path = tmp_path / "app.xml"
+    _set_mode(gui.ipars, "Drift", False, False, 1)
+    assert result(gui.ipars.save_xml(str(path))) is True
+    text = path.read_text().replace('ref="NO_EXPOSURES"', 'ref="SOMETHING_ELSE"')
+    path.write_text(text)
+
+    _set_mode(gui.ipars, "FullFrame", True, False, 0)
+    assert gui.ipars.load_xml(str(path)) is False
+    assert gui.ipars.app.value() == "FullFrame"

@@ -59,6 +59,10 @@ _TEMPLATE_MAP = {
         "appl4_frameover_app.xml",
         "appl4_frameover_cfg.xml",
     ),
+    ("FullFrame", False, True, 0): (
+        "appl10_frameover_mindead_app.xml",
+        "appl10_frameover_mindead_cfg.xml",
+    ),
     ("Windows", False, False, 1): (
         "appl5_window1pair_app.xml",
         "appl5_window1pair_cfg.xml",
@@ -80,6 +84,76 @@ _TEMPLATE_MAP = {
 
 # Reverse map: cfg_id -> (mode, clear, oscan, npairs)
 _CFG_ID_TO_MODE = {cfg_id: key for key, (_, cfg_id) in _TEMPLATE_MAP.items()}
+
+# set_parameter refs present in every application (window refs are added
+# per pair, see _window_refs)
+_REQUIRED_PARAMS = (
+    "X_BIN_FAC",
+    "Y_BIN_FAC",
+    "NBLUE",
+    "GAIN_SPEED",
+    "EXPOSE_TIME",
+    "NO_EXPOSURES",
+)
+
+# <user> fields that the GUI writes from its own widgets. "flags" comes from
+# the run type, which is never restored from a loaded file.
+_MANAGED_USER_FIELDS = ("target", "filters", "ID", "PI", "Observers", "flags")
+
+# <user> fields describing the state of the instrument when an application is
+# posted. They are regenerated on every post, and never carried over from a
+# loaded file, since they would be stale.
+_POSTING_USER_FIELDS = (
+    "revision",
+    "RedTempData",
+    "GreenTempData",
+    "BlueTempData",
+    "SlidePos",
+)
+
+
+def _window_refs(k):
+    """
+    Returns the set_parameter refs for window pair ``k`` (1-based), in the
+    order (xsl, xsr, ys, nx, ny) used by ``WinPairs.params``.
+    """
+    return (
+        "X{}L_START".format(k),
+        "X{}R_START".format(k),
+        "Y{}_START".format(k),
+        "X{}_SIZE".format(k),
+        "Y{}_SIZE".format(k),
+    )
+
+
+def _to_int(value):
+    """
+    Converts a set_parameter value to an int. Values may be decimal or
+    hexadecimal (e.g. NBLUE is often written "0x1").
+    """
+    value = value.strip()
+    try:
+        return int(value, 0)
+    except ValueError:
+        # int(..., 0) rejects decimals with leading zeros such as "0100"
+        return int(value, 10)
+
+
+def _append_user(root_elem, fields):
+    """
+    Appends a ``<user>`` element to ``root_elem`` containing one child per
+    ``(tag, value)`` pair in ``fields``, indented for readability.
+    """
+    user = ET.SubElement(root_elem, "user")
+    user.tail = "\n"
+    child = None
+    for tag, value in fields:
+        child = ET.SubElement(user, tag)
+        child.text = value
+        child.tail = "\n    "
+    if child is not None:
+        user.text = "\n    "
+        child.tail = "\n"
 
 
 def _apply_state(g, state):
@@ -164,10 +238,16 @@ class InstPars(tk.LabelFrame):
         self.expose_frac.pack(side=tk.LEFT)
         self.expose_frac.disable()
 
+        # Number of exposures; -1 means keep going until stopped (as in the
+        # Java Udriver)
+        tk.Label(lhs, text="Num. exposures").grid(row=5, column=0, sticky=tk.W)
+        self.nexp = w.RangedInt(lhs, -1, -1, 100000, self.check, False, width=6)
+        self.nexp.grid(row=5, column=1, sticky=tk.W, pady=5)
+
         # u-band coadds
-        tk.Label(lhs, text="u-band coadds").grid(row=5, column=0, sticky=tk.W)
+        tk.Label(lhs, text="u-band coadds").grid(row=6, column=0, sticky=tk.W)
         self.nblue = w.RangedInt(lhs, 1, 1, 1000, self.check, False, width=4)
-        self.nblue.grid(row=5, column=1, sticky=tk.W, pady=5)
+        self.nblue.grid(row=6, column=1, sticky=tk.W, pady=5)
 
         # Right-hand side: the window parameters
         rhs = tk.Frame(self)
@@ -209,6 +289,11 @@ class InstPars(tk.LabelFrame):
         lhs.pack(side=tk.LEFT, anchor=tk.N, padx=5)
         rhs.pack(side=tk.LEFT, anchor=tk.N, padx=5)
 
+        # <user> fields from the last loaded application that the GUI does not
+        # manage itself. They are written back out when the application is
+        # saved or posted, which allows extra target metadata to be stored.
+        self._extra_user = {}
+
         self._frozen = False
         self.check()
 
@@ -228,6 +313,20 @@ class InstPars(tk.LabelFrame):
     @property
     def isDriftMode(self):
         return self.app.value() == "Drift"
+
+    def exposeTime(self):
+        """
+        Returns the exposure delay to send to the servers (EXPOSE_TIME), an
+        integer number of 0.1 ms.
+
+        In non-expert mode this is at least 5 (0.5 ms), as in the Java Udriver,
+        to get around a rare problem where the 0.1 ms part is set to zero.
+        """
+        g = get_root(self).globals
+        expose = 10 * self.expose.value() + self.expose_frac.value()
+        if g.cpars.get("expert_level", 0) == 0:
+            expose = max(5, expose)
+        return expose
 
     # ------------------------------------------------------------------
     # XML application management
@@ -254,28 +353,129 @@ class InstPars(tk.LabelFrame):
         app_file, cfg_id = _TEMPLATE_MAP[key]
         return app_file, cfg_id, npairs
 
+    def _current_params(self, npairs):
+        """
+        Returns a dict of set_parameter ref -> value string for the current
+        GUI settings, for an application with ``npairs`` window pairs.
+        """
+        speed = _GAIN_SPEED.get(self.readSpeed.value())
+        if speed is None:
+            raise ValueError(
+                "unknown readout speed '{}'".format(self.readSpeed.value())
+            )
+        params = {
+            "X_BIN_FAC": str(self.wframe.xbin.value()),
+            "Y_BIN_FAC": str(self.wframe.ybin.value()),
+            "NBLUE": str(self.nblue.value()),
+            "GAIN_SPEED": speed,
+            "EXPOSE_TIME": str(self.exposeTime()),
+            "NO_EXPOSURES": str(self.nexp.value()),
+        }
+        for n in range(npairs):
+            refs = _window_refs(n + 1)
+            values = self.wframe.params(n)
+            params.update({ref: str(value) for ref, value in zip(refs, values)})
+        return params
+
+    def _gui_user_fields(self, g):
+        """
+        Returns the ``<user>`` fields set from the run parameters and run type,
+        as a list of ``(tag, value)`` pairs. Empty if those panels don't exist.
+
+        As in the Java Udriver, calibration runs get the run type as their
+        target name (e.g. "Bias") and "Calib" as their programme ID and PI.
+        """
+        if getattr(g, "observe", None) is None or getattr(g, "rpars", None) is None:
+            return []
+
+        runtype = g.observe.runType()
+        if runtype in ("data", "acquisition", "technical"):
+            target = g.rpars.target.value()
+            prog_id = g.rpars.prog_id.value()
+            pi = g.rpars.pi.value()
+        else:
+            target = runtype.capitalize()
+            prog_id = pi = "Calib"
+
+        # flags are the same as run type, but "data caution" for "acquisition"
+        flags = "data caution" if runtype == "acquisition" else runtype
+
+        return [
+            ("target", target),
+            ("filters", g.rpars.filter_string),
+            ("ID", prog_id),
+            ("PI", pi),
+            ("Observers", g.rpars.observers.value()),
+            ("flags", flags),
+        ]
+
     @inlineCallbacks
-    def create_xml(self):
+    def _posting_user_fields(self, g):
+        """
+        Returns the ``<user>`` fields that record the state of the instrument
+        when an application is posted, as a list of ``(tag, value)`` pairs.
+
+        Falls back as the Java Udriver does if information is unavailable:
+        the revision is written as 0, and the temperatures and slide position
+        are left out. A warning is logged in each case.
+        """
+        fields = []
+
+        version = yield tools.readServerVersion(g)
+        if version is None:
+            g.clog.warn("Camera server version unknown; writing revision = 0")
+            version = 0
+        fields.append(("revision", str(version)))
+
+        temps = yield tools.fetchCCDTemperatures(g)
+        if temps is not None:
+            fields.extend(temps.items())
+
+        slide = yield tools.fetchSlidePosition(g)
+        if slide is not None:
+            fields.append(("SlidePos", slide))
+
+        return fields
+
+    @inlineCallbacks
+    def create_xml(self, posting=False):
         """
         Build an XML application string from the current GUI settings.
 
-        Loads the appropriate template file, substitutes all
-        ``set_parameter`` values with the current widget values, appends
-        a ``<user>`` metadata block from ``g.cpars``, and returns the
+        Checks the current settings, loads the appropriate template,
+        substitutes all ``set_parameter`` values with the current widget
+        values, appends a ``<user>`` metadata block and returns the
         serialised XML string.
+
+        The ``<user>`` block contains, in order: the fields set from the run
+        parameters and run type; any extra fields carried over from the last
+        loaded application; and, if ``posting``, the server revision, CCD
+        temperatures and slide position.
+
+        Parameters
+        ----------
+        posting : bool
+            True if the application is about to be posted to the servers,
+            rather than saved to disk.
 
         Returns ``None`` on failure (error is logged to ``g.clog``).
         """
         g = get_root(self).globals
+        if not self.check():
+            g.clog.error(
+                "create_xml: current settings are invalid; application not created"
+            )
+            return None
+
         try:
             app_file, cfg_id, npairs = self._which_template()
+            params = self._current_params(npairs)
         except ValueError as exc:
             g.clog.error("create_xml: {}".format(exc))
             return None
 
         if g.cpars.get("templates_from_server", False):
             xml_string = yield tools.fetchApp(g, app_file)
-            print("fetched template {} from server: {}".format(app_file, xml_string))
             if xml_string is None:
                 g.clog.error(
                     "create_xml: failed to fetch template {} from server".format(
@@ -318,106 +518,30 @@ class InstPars(tk.LabelFrame):
                 )
                 return None
 
-        # Collect current GUI values
-        xbin = self.wframe.xbin.value()
-        ybin = self.wframe.ybin.value()
-        speed = _GAIN_SPEED.get(self.readSpeed.value())
-        if speed is None:
-            g.clog.error(
-                "create_xml: unknown readout speed '{}'".format(self.readSpeed.value())
-            )
-            return None
-        # EXPOSE_TIME is in units of 0.1 ms; the Python widget stores whole ms
-        expose = self.expose.value() * 10 + self.expose_frac.value()
-
-        found = {
-            "X_BIN_FAC": False,
-            "Y_BIN_FAC": False,
-            "NBLUE": False,
-            "GAIN_SPEED": False,
-            "EXPOSE_TIME": False,
-        }
-        for n in range(npairs):
-            found["Y{}_START".format(n + 1)] = False
-            found["X{}L_START".format(n + 1)] = False
-            found["X{}R_START".format(n + 1)] = False
-            found["X{}_SIZE".format(n + 1)] = False
-            found["Y{}_SIZE".format(n + 1)] = False
-
+        # Substitute the current GUI values
+        found = set()
         for elem in root_elem.iter("set_parameter"):
             ref = elem.get("ref", "")
-            if ref == "X_BIN_FAC":
-                elem.set("value", str(xbin))
-                found["X_BIN_FAC"] = True
-            elif ref == "Y_BIN_FAC":
-                elem.set("value", str(ybin))
-                found["Y_BIN_FAC"] = True
-            elif ref == "NBLUE":
-                elem.set("value", str(self.nblue.value()))
-                found["NBLUE"] = True
-            elif ref == "GAIN_SPEED":
-                elem.set("value", speed)
-                found["GAIN_SPEED"] = True
-            elif ref == "EXPOSE_TIME":
-                elem.set("value", str(expose))
-                found["EXPOSE_TIME"] = True
-            else:
-                for n in range(npairs):
-                    k = n + 1
-                    xsl, xsr, ys, nx, ny = self.wframe.params(n)
-                    if ref == "Y{}_START".format(k):
-                        elem.set("value", str(ys))
-                        found[ref] = True
-                    elif ref == "X{}L_START".format(k):
-                        elem.set("value", str(xsl))
-                        found[ref] = True
-                    elif ref == "X{}R_START".format(k):
-                        elem.set("value", str(xsr))
-                        found[ref] = True
-                    elif ref == "X{}_SIZE".format(k):
-                        elem.set("value", str(nx))
-                        found[ref] = True
-                    elif ref == "Y{}_SIZE".format(k):
-                        elem.set("value", str(ny))
-                        found[ref] = True
+            if ref in params:
+                elem.set("value", params[ref])
+                found.add(ref)
 
-        missing = [k for k, v in found.items() if not v]
+        missing = sorted(set(params) - found)
         if missing:
             g.clog.error(
                 "create_xml: failed to locate set_parameter(s): {}".format(missing)
             )
             return None
 
-        # Append <user> metadata block
-        user_elem = ET.SubElement(root_elem, "user")
-        if (
-            getattr(g, "observe", None) is not None
-            and getattr(g, "rpars", None) is not None
-        ):
-            # get run type
-            runtype = g.observe.runType()
-            print("runtype = {}".format(runtype))
-            # target name depends on run type
-            if runtype in ["data", "technical", "acquisition"]:
-                target = g.rpars.target.value()
-            else:
-                # e.g BIAS, FLAT, DARK
-                target = runtype.upper()
-            ET.SubElement(user_elem, "target").text = target
-
-            # filters
-            ET.SubElement(user_elem, "filters").text = g.rpars.filter_string
-            # ID, PI, Observers
-            ET.SubElement(user_elem, "ID").text = g.rpars.prog_id.value()
-            ET.SubElement(user_elem, "PI").text = g.rpars.pi.value()
-            ET.SubElement(user_elem, "Observers").text = g.rpars.observers.value()
-
-            # flags are the same as run type, but "data caution" for "acquisition"
-            if runtype == "acquisition":
-                flags = "data caution"
-            else:
-                flags = runtype
-            ET.SubElement(user_elem, "flags").text = flags
+        # Build the <user> metadata block, replacing any in the template
+        for old_user in root_elem.findall("user"):
+            root_elem.remove(old_user)
+        fields = self._gui_user_fields(g)
+        fields.extend(self._extra_user.items())
+        if posting:
+            posting_fields = yield self._posting_user_fields(g)
+            fields.extend(posting_fields)
+        _append_user(root_elem, fields)
 
         # Serialise
         buf = io.BytesIO()
@@ -430,19 +554,36 @@ class InstPars(tk.LabelFrame):
 
         Reads ``executablecode xlink:href`` to identify the application type,
         then extracts all ``set_parameter`` values and sets the corresponding
-        widgets.  Finishes by calling ``self.check()``.
+        widgets. Nothing is changed if the file is incomplete or invalid.
+
+        The target, programme ID, PI and observers are restored from the
+        ``<user>`` section. The run type (``<flags>``) is deliberately not
+        restored: it must always be chosen by hand, so that a run cannot be
+        started without the user picking the correct run type. As in the
+        Java Udriver, the filters are
+        not, since they should reflect the filters actually in place. Any
+        other ``<user>`` fields (apart from those regenerated on posting) are
+        kept and written back out when the application is saved or posted;
+        this allows extra target metadata to be stored.
+
+        Finishes by calling ``self.check()``.
 
         Parameters
         ----------
         path : str
             Absolute path to the XML application file.
+
+        Returns
+        -------
+        bool
+            True if the application was loaded.
         """
         g = get_root(self).globals
         try:
             tree = ET.parse(path)
         except Exception as exc:
             g.clog.error("load_xml: cannot parse {}: {}".format(path, exc))
-            return
+            return False
 
         root_elem = tree.getroot()
 
@@ -456,15 +597,49 @@ class InstPars(tk.LabelFrame):
             g.clog.error(
                 "load_xml: cannot find executablecode element in {}".format(path)
             )
-            return
+            return False
 
         if cfg_id not in _CFG_ID_TO_MODE:
             g.clog.error(
                 "load_xml: unrecognised application id '{}' in {}".format(cfg_id, path)
             )
-            return
+            return False
 
         mode, clear, oscan, npairs = _CFG_ID_TO_MODE[cfg_id]
+
+        # Read and check all parameter values before changing any widgets
+        values = {}
+        for elem in root_elem.iter("set_parameter"):
+            ref, val = elem.get("ref"), elem.get("value")
+            if ref is not None and val is not None:
+                values[ref] = val.strip()
+
+        required = list(_REQUIRED_PARAMS)
+        for n in range(npairs):
+            required.extend(_window_refs(n + 1))
+        missing = [ref for ref in required if ref not in values]
+        if missing:
+            g.clog.error(
+                "load_xml: failed to find set_parameter(s) {} in {}".format(
+                    missing, path
+                )
+            )
+            return False
+
+        speed_name = _SPEED_CODE.get(values["GAIN_SPEED"].lower())
+        if speed_name is None:
+            g.clog.error(
+                "load_xml: unrecognised GAIN_SPEED '{}' in {}".format(
+                    values["GAIN_SPEED"], path
+                )
+            )
+            return False
+
+        try:
+            ints = {ref: _to_int(values[ref]) for ref in required if ref != "GAIN_SPEED"}
+        except ValueError as exc:
+            g.clog.error("load_xml: bad parameter value in {}: {}".format(path, exc))
+            return False
 
         # Set mode widgets
         self.app.set(mode)
@@ -473,44 +648,55 @@ class InstPars(tk.LabelFrame):
         if not self.isFF:
             self.wframe.npair.set(npairs)
 
-        # Extract set_parameter values
-        for elem in root_elem.iter("set_parameter"):
-            ref = elem.get("ref", "")
-            val = elem.get("value", "")
-            if ref == "X_BIN_FAC":
-                self.wframe.xbin.set(int(val))
-            elif ref == "Y_BIN_FAC":
-                self.wframe.ybin.set(int(val))
-            elif ref == "NBLUE":
-                self.nblue.set(int(val, 0))
-            elif ref == "GAIN_SPEED":
-                speed_name = _SPEED_CODE.get(val)
-                if speed_name:
-                    self.readSpeed.set(speed_name)
-                else:
-                    g.clog.warn(
-                        "load_xml: unrecognised GAIN_SPEED '{}'; ignoring".format(val)
-                    )
-            elif ref == "EXPOSE_TIME":
-                # EXPOSE_TIME is in 0.1 ms units; Python widget stores whole ms
-                self.expose.set(int(val) // 10)
-                self.expose_frac.set(int(val) % 10)
-            else:
-                for n in range(npairs):
-                    k = n + 1
-                    if ref == "Y{}_START".format(k):
-                        self.wframe.ys[n].set(int(val))
-                    elif ref == "X{}L_START".format(k):
-                        self.wframe.xsl[n].set(int(val))
-                    elif ref == "X{}R_START".format(k):
-                        self.wframe.xsr[n].set(int(val))
-                    elif ref == "X{}_SIZE".format(k):
-                        self.wframe.nx[n].set(int(val))
-                    elif ref == "Y{}_SIZE".format(k):
-                        self.wframe.ny[n].set(int(val))
+        # Set parameter widgets
+        self.wframe.xbin.set(ints["X_BIN_FAC"])
+        self.wframe.ybin.set(ints["Y_BIN_FAC"])
+        self.nblue.set(ints["NBLUE"])
+        self.readSpeed.set(speed_name)
+        # EXPOSE_TIME is in 0.1 ms units; split into whole ms and tenths
+        self.expose.set(ints["EXPOSE_TIME"] // 10)
+        self.expose_frac.set(ints["EXPOSE_TIME"] % 10)
+        self.nexp.set(ints["NO_EXPOSURES"])
+        for n in range(npairs):
+            xsl, xsr, ys, nx, ny = (ints[ref] for ref in _window_refs(n + 1))
+            self.wframe.xsl[n].set(xsl)
+            self.wframe.xsr[n].set(xsr)
+            self.wframe.ys[n].set(ys)
+            self.wframe.nx[n].set(nx)
+            self.wframe.ny[n].set(ny)
+
+        self._load_user(g, root_elem)
 
         self.check()
         g.clog.info("load_xml: loaded {}".format(os.path.basename(path)))
+        return True
+
+    def _load_user(self, g, root_elem):
+        """
+        Restores the run parameters from the ``<user>`` section of a loaded
+        application, and stores any fields the GUI doesn't manage in
+        ``self._extra_user``. The run type is not restored (see
+        :meth:`load_xml`).
+        """
+        fields = {}
+        user = root_elem.find("user")
+        if user is not None:
+            for child in user:
+                fields[child.tag] = (child.text or "").strip()
+
+        self._extra_user = {
+            tag: value
+            for tag, value in fields.items()
+            if tag not in _MANAGED_USER_FIELDS and tag not in _POSTING_USER_FIELDS
+        }
+
+        # As in the Java Udriver, missing fields blank the corresponding widget
+        rpars = getattr(g, "rpars", None)
+        if rpars is not None:
+            rpars.target.set(fields.get("target", ""))
+            rpars.prog_id.set(fields.get("ID", ""))
+            rpars.pi.set(fields.get("PI", ""))
+            rpars.observers.set(fields.get("Observers", ""))
 
     @inlineCallbacks
     def save_xml(self, path):
@@ -524,19 +710,26 @@ class InstPars(tk.LabelFrame):
         ----------
         path : str
             Destination file path.
+
+        Returns
+        -------
+        bool
+            True if the file was written.
         """
         g = get_root(self).globals
         xml_string = yield self.create_xml()
         if xml_string is None:
             g.clog.error("save_xml: create_xml failed; file not written")
-            return
+            return False
         try:
             with open(path, "w", encoding="UTF-8") as fh:
                 fh.write(xml_string)
-            g.clog.info("save_xml: written to {}".format(os.path.basename(path)))
-            self.enable()
         except OSError as exc:
             g.clog.error("save_xml: cannot write {}: {}".format(path, exc))
+            return False
+        g.clog.info("save_xml: written to {}".format(os.path.basename(path)))
+        self.enable()
+        return True
 
     def freeze(self):
         """Disable all input widgets (called when a run is started)."""
@@ -546,6 +739,7 @@ class InstPars(tk.LabelFrame):
         self.oscan.disable()
         self.readSpeed.disable()
         self.expose.disable()
+        self.nexp.disable()
         self.nblue.disable()
         self.expose_frac.disable()
         # everything=True ensures xbin/ybin are also disabled
@@ -557,6 +751,7 @@ class InstPars(tk.LabelFrame):
         self.app.enable()
         self.readSpeed.enable()
         self.expose.enable()
+        self.nexp.enable()
         self.nblue.enable()
         # expose_frac is only re-enabled if in expert mode
         g = get_root(self).globals
@@ -575,8 +770,8 @@ class InstPars(tk.LabelFrame):
 
         Rules (matching the Java Udriver):
           - Drift mode : npairs forced to 1; clear and overscan disabled.
-          - Full Frame  : wframe disabled; overscan only allowed when clear
-                          is also enabled.
+          - Full Frame  : wframe disabled; clear and overscan can be
+                          combined freely.
           - Windows     : overscan never allowed; clear only allowed with
                           exactly 1 window pair.
         """
@@ -598,13 +793,7 @@ class InstPars(tk.LabelFrame):
         elif self.isFF:
             self.wframe.disable()
             self.clear.enable()
-            # Overscan is only valid in FF mode when clear is also on.
-            if self.clear():
-                self.oscan.enable()
-            else:
-                if self.oscan():
-                    self.oscan.set(0)
-                self.oscan.disable()
+            self.oscan.enable()
 
         else:
             # Windows mode
@@ -722,8 +911,8 @@ class InstPars(tk.LabelFrame):
             raise RuntimeError("unknown read speed")
         video = cdsTime + pars.SWITCH_TIME
 
-        # exposure delay in microsecs
-        expose = self.expose.value() * 1000 + self.expose_frac.value() * 100
+        # exposure delay in microsecs (exposeTime is in units of 0.1 ms)
+        expose = self.exposeTime() * 100
 
         # binning values
         xbin = self.wframe.xbin.value()
@@ -751,17 +940,23 @@ class InstPars(tk.LabelFrame):
             readout /= 1.0e6
 
         elif self.isFF and self.oscan():
-            clearTime = (1033 + 1032) * pars.VCLOCK_FRAME
             frameTransfer = 1033 * pars.VCLOCK_FRAME
             readout = (
                 pars.VCLOCK_STORAGE * ybin
                 + 540 * pars.HCLOCK
                 + ((540 / xbin) + 2) * video
             ) * (1032 / ybin)
-            cycleTime = (
-                pars.INVERSION_DELAY + expose + clearTime + frameTransfer + readout
-            ) / 1.0e6
-            exposureTime = expose / 1e6
+            if self.clear():
+                clearTime = (1033 + 1032) * pars.VCLOCK_FRAME
+                cycleTime = (
+                    pars.INVERSION_DELAY + expose + clearTime + frameTransfer + readout
+                ) / 1.0e6
+                exposureTime = expose / 1e6
+            else:
+                cycleTime = (
+                    pars.INVERSION_DELAY + expose + frameTransfer + readout
+                ) / 1.0e6
+                exposureTime = cycleTime - frameTransfer / 1.0e6
             readout /= 1.0e6
 
         elif self.isDriftMode:
@@ -1665,7 +1860,8 @@ class SetupServer(w.ActButton):
     """
     Class defining the 'Setup servers' button's operation.
 
-    Executes the generic ULTRACAM initialisation application on both servers.
+    Executes the telescope-specific and generic ULTRACAM initialisation
+    applications on both servers (see :func:`tools.setupServers`).
     """
 
     def __init__(self, master, width):
@@ -1676,8 +1872,7 @@ class SetupServer(w.ActButton):
     def act(self):
         g = get_root(self).globals
         g.clog.debug("Setup servers pressed")
-        app = g.cpars.get("generic_app", "ultracam.xml")
-        ok = yield tools.execRemoteApp(g, app)
+        ok = yield tools.setupServers(g)
         if ok:
             g.clog.info("Servers set up")
             _apply_state(g, "after_setup_server")
@@ -1688,7 +1883,7 @@ class PowerOn(w.ActButton):
     """
     Class defining the 'Power on' button's operation.
 
-    Executes the power-on application on both servers.
+    Executes the power-on application on both servers, then sends GO.
     """
 
     def __init__(self, master, width):
@@ -1700,9 +1895,7 @@ class PowerOn(w.ActButton):
         g = get_root(self).globals
         g.clog.debug("Power on pressed")
         app = g.cpars.get("power_on_app", "appl1_pon_cfg.xml")
-        ok = yield tools.execRemoteApp(g, app)
-        go_ok = yield tools.execCommand(g, "GO")
-        ok = ok and go_ok
+        ok = yield tools.execRemoteAppAndGo(g, app)
         if ok:
             g.clog.info("Powered on SDSU")
             _apply_state(g, "after_power_on")
@@ -1713,7 +1906,7 @@ class PowerOff(w.ActButton):
     """
     Class defining the 'Power off' button's operation.
 
-    Executes the power-off application on both servers.
+    Executes the power-off application on both servers, then sends GO.
     """
 
     def __init__(self, master, width):
@@ -1725,9 +1918,7 @@ class PowerOff(w.ActButton):
         g = get_root(self).globals
         g.clog.debug("Power off pressed")
         app = g.cpars.get("power_off_app", "appl2_pof_cfg.xml")
-        ok = yield tools.execRemoteApp(g, app)
-        go_ok = yield tools.execCommand(g, "GO")
-        ok = ok and go_ok
+        ok = yield tools.execRemoteAppAndGo(g, app)
         if ok:
             g.clog.info("Powered off SDSU")
             _apply_state(g, "after_power_off")
@@ -1739,7 +1930,9 @@ class SetupAll(w.ActButton):
     Class defining the 'Initialise' button's operation (noddy mode).
 
     Performs a full initialisation sequence: system reset, server setup,
-    then power on.
+    then power on. The button states are updated after each successful
+    step so that, if a later step fails, they reflect how far the
+    sequence got.
     """
 
     def __init__(self, master, width):
@@ -1754,21 +1947,27 @@ class SetupAll(w.ActButton):
         if not ok:
             g.clog.warn("System reset failed; aborting initialise")
             return False
+        _apply_state(g, "after_reset_sdsu")
 
-        ok = yield tools.execRemoteApp(g, g.cpars.get("generic_app", "ultracam.xml"))
+        ok = yield tools.setupServers(g)
         if not ok:
             g.clog.warn("Server setup failed; aborting initialise")
             return False
+        _apply_state(g, "after_setup_server")
 
-        ok = yield tools.execRemoteApp(
+        ok = yield tools.execRemoteAppAndGo(
             g, g.cpars.get("power_on_app", "appl1_pon_cfg.xml")
         )
-        go_ok = yield tools.execCommand(g, "GO")
-        ok = ok and go_ok
-        if ok:
-            g.clog.info("Initialise complete")
-            _apply_state(g, "after_power_on")
-        return ok
+        if not ok:
+            g.clog.warn(
+                "Power on failed; you may want to switch to expert mode "
+                "to continue with individual commands"
+            )
+            return False
+
+        g.clog.info("Initialise complete")
+        _apply_state(g, "after_power_on")
+        return True
 
 
 # Button widgets for the Observe frame
@@ -1822,12 +2021,12 @@ class SaveApp(w.ActButton):
         if not path:
             return
         g.clog.info("Saving application to: {}".format(path))
-        if g.ipars is not None and hasattr(g.ipars, "save_xml"):
-            yield g.ipars.save_xml(path)
-        else:
+        if g.ipars is None or not hasattr(g.ipars, "save_xml"):
             g.clog.warn("save_xml not yet implemented on ipars")
+            return
 
-        if getattr(g, "observe", None) is not None:
+        ok = yield g.ipars.save_xml(path)
+        if ok and getattr(g, "observe", None) is not None:
             g.observe.apply_state("after_save_app")
 
 
@@ -1868,7 +2067,7 @@ class StartRun(w.ActButton):
             g.clog.warn("create_xml not yet implemented on ipars")
             return False
 
-        xml_string = yield g.ipars.create_xml()
+        xml_string = yield g.ipars.create_xml(posting=True)
         if xml_string is None:
             g.clog.warn("create_xml returned None; run not started")
             return False
@@ -1888,7 +2087,9 @@ class StartRun(w.ActButton):
 
 class StopRun(w.ActButton):
     """
-    Stop the current exposure by sending the ST command to the camera server.
+    Stop the current exposure by sending the EX,0 command to the camera server.
+
+    The Java Udriver originally sent "ST" but was changed to "EX,0" in 2010.
     """
 
     def __init__(self, master, width):
@@ -1899,7 +2100,7 @@ class StopRun(w.ActButton):
     def act(self):
         g = get_root(self).globals
         g.clog.debug("Stop exposure pressed")
-        ok = yield tools.execCommand(g, "ST")
+        ok = yield tools.execCommand(g, "EX,0")
         if ok:
             g.clog.info("Exposure stopped")
             _apply_state(g, "after_stop_run")

@@ -72,6 +72,9 @@ def _make_handler(xml_body):
             self.wfile.write(body)
 
         def do_GET(self):
+            logging.getLogger("server").info(
+                "port %d: GET %s", self.server.server_address[1], self.path
+            )
             self._send_xml()
 
         def do_POST(self):
@@ -79,6 +82,12 @@ def _make_handler(xml_body):
             length = int(self.headers.get("Content-Length", 0))
             if length:
                 self.rfile.read(length)
+            logging.getLogger("server").info(
+                "port %d: POST %s (%d bytes)",
+                self.server.server_address[1],
+                self.path,
+                length,
+            )
             self._send_xml()
 
         def log_message(self, fmt, *args):  # silence access log noise
@@ -170,7 +179,7 @@ def build(root):
         "observers": "",
         "run_type": "data",
         "telins_name": "NTT_CUBE",
-        "templates_from_server": True,
+        "templates_from_server": False,
     }
 
     # ---- log text widget -----------------------------------------------------
