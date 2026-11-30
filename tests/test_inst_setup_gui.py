@@ -21,6 +21,8 @@ Run with::
 from __future__ import print_function, unicode_literals
 
 import logging
+import os
+import tempfile
 import threading
 import tkinter as tk
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -35,6 +37,8 @@ from hcam_widgets.ultracam.widgets import (
     InstSetup,
     Observe,
     RunPars,
+    save_last_application,
+    startup,
 )
 from hcam_widgets.widgets import AstroFrame
 
@@ -63,16 +67,22 @@ DATA_XML = (
 # with a finite number of exposures is seen to finish at the first check
 STATUS_XML = '<?xml version="1.0"?><status><state server="IDLE"/></status>'
 
+# Reply to the data server's 'fstatus' request, giving the last run written
+FSTATUS_XML = '<?xml version="1.0"?><fstatus><lastfile path="/data/run012"/></fstatus>'
+
+# Replies to particular GET paths
+SPECIAL_REPLIES = {"/status": STATUS_XML, "/fstatus": FSTATUS_XML}
+
 
 def _make_handler(xml_body):
     """
     Return a request handler that replies with *xml_body* for GET and POST,
-    except for GET /status, which gets STATUS_XML.
+    except for the paths in SPECIAL_REPLIES.
     """
 
     class _Handler(BaseHTTPRequestHandler):
         def _send_xml(self):
-            body = (STATUS_XML if self.path == "/status" else xml_body).encode()
+            body = SPECIAL_REPLIES.get(self.path, xml_body).encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/xml")
             self.send_header("Content-Length", str(len(body)))
@@ -188,6 +198,9 @@ def build(root):
         "run_type": "data",
         "telins_name": "NTT_CUBE",
         "templates_from_server": False,
+        # save/restore the settings here rather than ~/.udriver.xml, so as
+        # not to interfere with a real installation
+        "last_app_file": os.path.join(tempfile.gettempdir(), "udriver_test.xml"),
     }
 
     # ---- log text widget -----------------------------------------------------
@@ -250,7 +263,9 @@ def build(root):
         ipars.setExpertLevel()
         g.clog.info("Expert level set to {}".format(lvl))
 
-    level_var = tk.IntVar(value=0)
+    # keep a reference on root: otherwise the variable is only held in a
+    # reference cycle, and garbage collection deletes it from Tcl
+    level_var = root.level_var = tk.IntVar(value=0)
     for label, lvl in [("Noddy (0)", 0), ("Expert (1)", 1), ("Super-expert (2)", 2)]:
         settings_menu.add_radiobutton(
             label=label,
@@ -296,6 +311,20 @@ def main():
     root = TestRoot()
     tksupport.install(root)
     build(root)
+
+    # restore the last settings and check for a run in progress once running
+    reactor.callWhenRunning(startup, root.globals)
+
+    # save the settings on closing the window, then stop
+    def _on_close():
+        def _quit(_):
+            tksupport.uninstall()
+            root.destroy()
+            reactor.stop()
+
+        save_last_application(root.globals).addBoth(_quit)
+
+    root.protocol("WM_DELETE_WINDOW", _on_close)
     reactor.run()
 
 

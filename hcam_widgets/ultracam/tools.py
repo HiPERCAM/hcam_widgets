@@ -677,14 +677,12 @@ def _parseRunState(xml_string):
 
 
 @inlineCallbacks
-def isRunActive(g, quiet=False):
+def getRunState(g, quiet=False):
     """
     Asks the data server whether a run is active.
 
     Sends a GET request to ``HTTP_DATA_SERVER/status``. Only the data server
     is asked, since the camera server stops a run if it is sent a command.
-    As in the Java Udriver, if the answer cannot be obtained the run is
-    assumed to be active.
 
     Parameters
     ----------
@@ -692,17 +690,18 @@ def isRunActive(g, quiet=False):
         Container with globals. Required ``cpars`` keys:
         ``ucam_server_on``, ``http_data_server``.
     quiet : bool
-        If True, failures are not logged (used when polling).
+        If True, failures are not logged.
 
     Returns
     -------
-    bool
-        False if the data server reports that it is idle, otherwise True.
+    bool or None
+        True if the data server reports a run in progress, False if it is
+        idle, None if the answer could not be obtained.
     """
     if not g.cpars.get("ucam_server_on", False):
         if not quiet:
-            g.clog.warn("isRunActive: ULTRACAM servers are not active")
-        return True
+            g.clog.warn("getRunState: ULTRACAM servers are not active")
+        return None
 
     url = _serverURL(g, "http_data_server") + "status"
     try:
@@ -710,10 +709,29 @@ def isRunActive(g, quiet=False):
         return _parseRunState(response.text.strip())
     except Exception as err:
         if not quiet:
-            g.clog.warn(
-                "isRunActive: {}; will assume that a run IS active".format(err)
-            )
+            g.clog.warn("getRunState: {}".format(err))
+        return None
+
+
+@inlineCallbacks
+def isRunActive(g, quiet=False):
+    """
+    Asks the data server whether a run is active (see :func:`getRunState`).
+
+    As in the Java Udriver, if the answer cannot be obtained the run is
+    assumed to be active.
+
+    Returns
+    -------
+    bool
+        False if the data server reports that it is idle, otherwise True.
+    """
+    state = yield getRunState(g, quiet)
+    if state is None:
+        if not quiet:
+            g.clog.warn("Will assume that a run IS active")
         return True
+    return state
 
 
 @inlineCallbacks

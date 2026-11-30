@@ -1033,3 +1033,193 @@ def test_server_errors_treated_as_still_running(gui, servers, clock):
     assert _status_polls(servers) > 1
     assert gui.observe.run_monitor.active
     assert _enabled(gui.observe.stopRun)
+
+
+# ---------------------------------------------------------------------------
+# Start-up and shutdown: saving/restoring settings, finding a run in progress
+# ---------------------------------------------------------------------------
+
+FSTATUS = DATA + "fstatus"
+
+
+def _fstatus(run):
+    return '<fstatus><lastfile path="/data/run{:03d}"/></fstatus>'.format(run)
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("Super u' Super g' Super r'", ("Super u'", "Super g'", "Super r'")),
+        ("u' g' r'", ("u'", "g'", "r'")),
+        ("Super u' HeII Super i'", ("Super u'", "HeII", "Super i'")),
+        ("(None) (None) (None)", ("(None)", "(None)", "(None)")),
+        ("u' Super z' r'", None),  # Super z' is not a green filter
+        ("u' g'", None),
+    ],
+)
+def test_split_filters(text, expected):
+    from hcam_widgets.ultracam import params as pars
+
+    options = (pars.BLUE_FILTER_NAMES, pars.GREEN_FILTER_NAMES, pars.RED_FILTER_NAMES)
+    assert uw._split_filters(text, options) == expected
+
+
+@pytest.fixture
+def last_app(gui, tmp_path):
+    path = tmp_path / "udriver.xml"
+    gui.cpars["last_app_file"] = str(path)
+    return path
+
+
+def test_save_and_restore_last_application(gui, last_app):
+    _set_mode(gui.ipars, "Windows", True, False, 1)
+    gui.ipars.nexp.set(7)
+    gui.rpars.target.set("WD1145")
+    gui.rpars.filter1.set("u'")
+    gui.rpars.filter2.set("HeII")
+    gui.rpars.filter3.set("Super i'")
+    _select_runtype(gui, "flat")
+    assert result(uw.save_last_application(gui)) is True
+    assert last_app.exists()
+
+    # change things, then restore
+    _set_mode(gui.ipars, "Drift", False, False, 1)
+    gui.ipars.nexp.set(-1)
+    gui.rpars.target.set("")
+    gui.rpars.filter1.set("Super u'")
+    _select_runtype(gui, "data")
+    assert uw.restore_last_application(gui) is True
+
+    assert gui.ipars.app.value() == "Windows" and gui.ipars.clear() == 1
+    assert gui.ipars.nexp.value() == 7
+    # a flat has 'Flat' as its target, written by the GUI
+    assert gui.rpars.target.value() == "Flat"
+    # unlike Load, restoring the last session restores the filters...
+    assert gui.rpars.filter_string == "u' HeII Super i'"
+    # ...but never the run type
+    assert gui.observe.runType() == "data"
+
+
+def test_restore_without_saved_file(gui, last_app):
+    assert uw.restore_last_application(gui) is False
+
+
+def test_save_and_restore_disabled(gui):
+    gui.cpars["last_app_file"] = ""
+    assert result(uw.save_last_application(gui)) is False
+    assert uw.restore_last_application(gui) is False
+
+
+def test_load_does_not_change_filters(gui, tmp_path):
+    path = tmp_path / "app.xml"
+    gui.rpars.filter1.set("u'")
+    assert result(gui.ipars.save_xml(str(path))) is True
+    gui.rpars.filter1.set("Super u'")
+    assert gui.ipars.load_xml(str(path)) is True
+    assert gui.rpars.filter1.value() == "Super u'"
+
+
+def test_run_in_progress_at_startup(gui, servers, clock):
+    servers.replies[STATUS] = BUSY
+    assert result(uw.check_for_active_run(gui)) is True
+    assert _enabled(gui.observe.stopRun)
+    assert not _enabled(gui.observe.startRun)
+    assert gui.ipars._frozen
+
+    # its length is unknown, so checking for its end starts straight away
+    monitor = gui.observe.run_monitor
+    assert monitor.active
+    polls = _status_polls(servers)
+    clock.advance(5.0)
+    assert _status_polls(servers) == polls + 1
+
+    # when it ends, the camera is known to be powered on, so choosing a run
+    # type allows a new run to be started
+    servers.replies[STATUS] = IDLE
+    clock.advance(5.0)
+    assert not monitor.active
+    assert not _enabled(gui.observe.stopRun)
+    _select_runtype(gui, "data")
+    assert _enabled(gui.observe.startRun)
+
+
+def test_no_run_in_progress_at_startup(gui, servers, clock):
+    servers.replies[STATUS] = IDLE
+    assert result(uw.check_for_active_run(gui)) is False
+    assert not _enabled(gui.observe.stopRun)
+    assert not gui.ipars._frozen
+    assert not gui.observe.run_monitor.active
+
+
+@pytest.mark.parametrize("problem", ["servers off", "bad reply"])
+def test_startup_run_state_unknown_changes_nothing(gui, servers, clock, problem):
+    if problem == "servers off":
+        gui.cpars["ucam_server_on"] = False
+    else:
+        servers.replies[STATUS] = "garbage"
+    assert result(uw.check_for_active_run(gui)) is None
+    assert not _enabled(gui.observe.stopRun)
+    assert not gui.ipars._frozen
+    assert not gui.observe.run_monitor.active
+
+
+def test_startup(gui, servers, clock, last_app):
+    gui.ipars.nexp.set(3)
+    assert result(uw.save_last_application(gui)) is True
+    gui.ipars.nexp.set(-1)
+    servers.replies[STATUS] = IDLE
+    servers.replies[FSTATUS] = _fstatus(12)
+    assert result(uw.startup(gui)) is False
+    assert gui.ipars.nexp.value() == 3
+    assert gui.observe.run_number() == 12
+
+
+# ---------------------------------------------------------------------------
+# Run number display
+# ---------------------------------------------------------------------------
+
+
+def test_run_number_initially_unknown(gui):
+    assert gui.observe.runNumber.cget("text") == "---"
+    assert gui.observe.run_number() is None
+
+
+def test_refresh_run_number(gui, servers):
+    servers.replies[FSTATUS] = _fstatus(41)
+    assert result(uw.refresh_run_number(gui)) == 41
+    assert gui.observe.runNumber.cget("text") == "41"
+    servers.replies[FSTATUS] = "<fstatus/>"
+    assert result(uw.refresh_run_number(gui)) is None
+    assert gui.observe.runNumber.cget("text") == "---"
+
+
+def test_start_run_shows_new_run_number(gui, servers, clock):
+    servers.replies[FSTATUS] = _fstatus(12)
+    _start_run(gui, -1)
+    assert gui.observe.run_number() == 13
+    # read before 'GO', so it is the number of the previous run
+    assert servers.calls.index(FSTATUS) < servers.calls.index(CAMERA + "exec?GO")
+
+
+def test_power_on_waits_then_reads_run_number(gui, servers, clock):
+    servers.replies[STATUS] = BUSY
+    servers.replies[FSTATUS] = _fstatus(7)
+    uw._apply_state(gui, "after_setup_server")
+    d = gui.setup.powerOn.act()
+    assert FSTATUS not in servers.calls  # still waiting for power-on to finish
+    clock.advance(1.0)
+    servers.replies[STATUS] = IDLE
+    clock.advance(1.0)
+    assert result(d) is True
+    assert gui.observe.run_number() == 7
+
+
+def test_power_on_run_number_timeout(gui, servers, clock):
+    servers.replies[STATUS] = BUSY
+    servers.replies[FSTATUS] = _fstatus(7)
+    d = gui.setup.powerOn.act()
+    clock.pump([1.0] * 10)  # each 1 s wait is scheduled after the last
+    assert result(d) is True  # the power on itself worked
+    assert _status_polls(servers) == 5
+    assert FSTATUS not in servers.calls
+    assert gui.observe.run_number() is None

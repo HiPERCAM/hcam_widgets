@@ -139,6 +139,39 @@ def _to_int(value):
         return int(value, 10)
 
 
+def _split_filters(text, option_lists):
+    """
+    Splits a ``<filters>`` string such as "Super u' g' Super r'" into one
+    filter name per arm.
+
+    The names are joined with spaces but may contain spaces themselves, so
+    every way of splitting the words into three groups is tried until each
+    group is one of the options for its arm.
+
+    Parameters
+    ----------
+    text : str
+        The filters string.
+    option_lists : sequence of 3 sequences of str
+        The allowed names for each arm.
+
+    Returns
+    -------
+    tuple of 3 str, or None if no split matches.
+    """
+    words = text.split()
+    for i in range(1, len(words) - 1):
+        for j in range(i + 1, len(words)):
+            names = (
+                " ".join(words[:i]),
+                " ".join(words[i:j]),
+                " ".join(words[j:]),
+            )
+            if all(name in options for name, options in zip(names, option_lists)):
+                return names
+    return None
+
+
 def _read_noise_index(xbin, ybin):
     """
     Returns the index into the ``READ_NOISE_*`` arrays, which hold values for
@@ -272,6 +305,15 @@ class RunMonitor(object):
             "Will check for the end of the run in {:.0f} s".format(initial_delay)
         )
 
+    def watch(self, poll_interval):
+        """
+        Starts checking for the end of a run straight away, every
+        ``poll_interval`` seconds. Used when the length of the run is not
+        known, e.g. one found to be in progress when the GUI starts.
+        """
+        self.stop()
+        self._start_polling(poll_interval)
+
     def stop(self):
         """Stops checking for the end of the run."""
         if self._first_poll is not None and self._first_poll.active():
@@ -304,6 +346,156 @@ class RunMonitor(object):
                 failure.getErrorMessage()
             )
         )
+
+
+# ---------------------------------------------------------------------------
+# Starting up and shutting down
+# ---------------------------------------------------------------------------
+
+# Where the application is saved on exit and restored from on start-up, as in
+# the Java Udriver. Override with the cpars key ``last_app_file``; set it to an
+# empty string to disable saving and restoring.
+LAST_APP_FILE = os.path.join(os.path.expanduser("~"), ".udriver.xml")
+
+
+def _last_app_file(g):
+    return g.cpars.get("last_app_file", LAST_APP_FILE)
+
+
+def restore_last_application(g):
+    """
+    Loads the application saved by :func:`save_last_application`, if there
+    is one, including the filters (but not the run type).
+
+    Returns
+    -------
+    bool
+        True if an application was loaded.
+    """
+    path = _last_app_file(g)
+    if not path or not os.path.exists(path) or getattr(g, "ipars", None) is None:
+        return False
+    return g.ipars.load_xml(path, load_filters=True)
+
+
+@inlineCallbacks
+def save_last_application(g):
+    """
+    Saves the current settings, to be restored the next time the GUI starts.
+    Call this when the GUI is closed.
+
+    Returns
+    -------
+    bool
+        True if the settings were saved.
+    """
+    path = _last_app_file(g)
+    if not path or getattr(g, "ipars", None) is None:
+        return False
+    ok = yield g.ipars.save_xml(path)
+    if not ok:
+        g.clog.warn("Could not save the current settings to {}".format(path))
+    return ok
+
+
+@inlineCallbacks
+def check_for_active_run(g, poll_interval=5.0):
+    """
+    Asks the data server whether a run is in progress, e.g. because the GUI
+    has been restarted during a run. If so, the buttons are put into the
+    'run in progress' state, so that it can be stopped, and the end of the
+    run is watched for.
+
+    Nothing is changed unless the data server definitely reports a run in
+    progress.
+
+    Parameters
+    ----------
+    g : hcam_widgets.globals.Container
+        Container with globals.
+    poll_interval : float
+        Seconds between checks for the end of the run. The length of the
+        run is not known, so checking starts straight away.
+
+    Returns
+    -------
+    bool or None
+        True if a run is in progress, False if not, None if unknown.
+    """
+    state = yield tools.getRunState(g)
+    if state is None:
+        g.clog.warn("Could not tell whether a run is in progress")
+    elif state:
+        g.clog.warn("A run is in progress; it can be stopped with 'Stop exposure'")
+        _apply_state(g, "after_start_run")
+        if getattr(g, "observe", None) is not None:
+            g.observe.run_monitor.watch(poll_interval)
+    else:
+        g.clog.info("No run in progress")
+    return state
+
+
+@inlineCallbacks
+def refresh_run_number(g, wait_for_idle=False):
+    """
+    Reads the number of the last run from the data server and displays it.
+
+    Parameters
+    ----------
+    g : hcam_widgets.globals.Container
+        Container with globals. Nothing is done if ``g.observe`` is not set.
+    wait_for_idle : bool
+        If True, first wait (up to 5 s) for any run to finish. Used after
+        powering on, since the power-on application is itself run, as in
+        the Java Udriver.
+
+    Returns
+    -------
+    int or None
+        The run number, or None if it could not be found.
+    """
+    observe = getattr(g, "observe", None)
+    if observe is None:
+        return None
+
+    if wait_for_idle:
+        from twisted.internet import task
+
+        for attempt in range(5):
+            active = yield tools.isRunActive(g, quiet=True)
+            if not active:
+                break
+            if attempt < 4:
+                yield task.deferLater(observe.run_monitor.clock, 1.0, lambda: None)
+        else:
+            g.clog.warn(
+                "Timed out waiting for the power-on to finish; "
+                "cannot read the run number"
+            )
+            observe.set_run_number(None)
+            return None
+
+    number = yield tools.get_run_number(g)
+    observe.set_run_number(number)
+    return number
+
+
+@inlineCallbacks
+def startup(g):
+    """
+    Call once the GUI has been built and the reactor is running. Restores
+    the settings from the last session, checks whether a run is in progress
+    and reads the current run number.
+
+    Returns
+    -------
+    bool or None
+        As :func:`check_for_active_run`.
+    """
+    restore_last_application(g)
+    state = yield check_for_active_run(g)
+    yield refresh_run_number(g)
+    return state
 
 
 # Each ULTRACAM CCD is read out through two outputs, which split the chip
@@ -736,7 +928,7 @@ class InstPars(tk.LabelFrame):
         tree.write(buf, xml_declaration=True, encoding="UTF-8")
         return buf.getvalue().decode("UTF-8")
 
-    def load_xml(self, path):
+    def load_xml(self, path, load_filters=False):
         """
         Load an XML application file and populate the GUI widgets.
 
@@ -748,11 +940,12 @@ class InstPars(tk.LabelFrame):
         ``<user>`` section. The run type (``<flags>``) is deliberately not
         restored: it must always be chosen by hand, so that a run cannot be
         started without the user picking the correct run type. As in the
-        Java Udriver, the filters are
-        not, since they should reflect the filters actually in place. Any
-        other ``<user>`` fields (apart from those regenerated on posting) are
-        kept and written back out when the application is saved or posted;
-        this allows extra target metadata to be stored.
+        Java Udriver, the filters are only restored if ``load_filters`` is
+        set (used when restoring the last session), since otherwise they
+        should reflect the filters actually in place. Any other ``<user>``
+        fields (apart from those regenerated on posting) are kept and written
+        back out when the application is saved or posted; this allows extra
+        target metadata to be stored.
 
         Finishes by calling ``self.check()``.
 
@@ -760,6 +953,8 @@ class InstPars(tk.LabelFrame):
         ----------
         path : str
             Absolute path to the XML application file.
+        load_filters : bool
+            True to restore the filters from the ``<user>`` section.
 
         Returns
         -------
@@ -863,18 +1058,18 @@ class InstPars(tk.LabelFrame):
             self.wframe.nx[n].set(nx)
             self.wframe.ny[n].set(ny)
 
-        self._load_user(g, root_elem)
+        self._load_user(g, root_elem, load_filters)
 
         self.check()
         g.clog.info("load_xml: loaded {}".format(os.path.basename(path)))
         return True
 
-    def _load_user(self, g, root_elem):
+    def _load_user(self, g, root_elem, load_filters=False):
         """
         Restores the run parameters from the ``<user>`` section of a loaded
         application, and stores any fields the GUI doesn't manage in
-        ``self._extra_user``. The run type is not restored (see
-        :meth:`load_xml`).
+        ``self._extra_user``. The run type is not restored, and the filters
+        only if ``load_filters`` (see :meth:`load_xml`).
         """
         fields = {}
         user = root_elem.find("user")
@@ -895,6 +1090,20 @@ class InstPars(tk.LabelFrame):
             rpars.prog_id.set(fields.get("ID", ""))
             rpars.pi.set(fields.get("PI", ""))
             rpars.observers.set(fields.get("Observers", ""))
+
+            if load_filters and fields.get("filters"):
+                choices = (rpars.filter1, rpars.filter2, rpars.filter3)
+                filters = _split_filters(
+                    fields["filters"], [choice.options for choice in choices]
+                )
+                if filters is None:
+                    g.clog.warn(
+                        "load_xml: could not interpret filters '{}'; "
+                        "filters not changed".format(fields["filters"])
+                    )
+                else:
+                    for choice, name in zip(choices, filters):
+                        choice.set(name)
 
     @inlineCallbacks
     def save_xml(self, path):
@@ -1928,9 +2137,25 @@ class Observe(tk.LabelFrame):
         self.startRun.grid(row=1, column=1, padx=2, pady=2)
         self.stopRun.grid(row=2, column=1, padx=2, pady=2)
 
+        # Number of the current (or last) run
+        rn_frame = tk.Frame(self)
+        tk.Label(rn_frame, text="Run number:").pack(side=tk.LEFT, padx=(0, 4))
+        self.runNumber = w.Ilabel(rn_frame, text="---", width=6, anchor=tk.W)
+        self.runNumber.pack(side=tk.LEFT)
+        rn_frame.grid(row=3, column=1, padx=2, pady=2, sticky=tk.W)
+
         self._powered_on = False  # True only after camera is powered on
         self.run_monitor = RunMonitor(get_root(self).globals)
         self.setExpertLevel()
+
+    def set_run_number(self, number):
+        """Displays the run number; None shows that it is not known."""
+        self.runNumber.config(text="---" if number is None else str(number))
+
+    def run_number(self):
+        """Returns the displayed run number, or None if it is not known."""
+        text = self.runNumber.cget("text")
+        return int(text) if text.isdigit() else None
 
     def apply_state(self, state):
         """
@@ -1947,7 +2172,8 @@ class Observe(tk.LabelFrame):
         # Track whether the camera is powered on, since a run can only be
         # started once it is. Any reset or server setup means it has to be
         # powered on again.
-        if state == "after_power_on":
+        if state in ("after_power_on", "after_start_run"):
+            # a run can only be in progress if the camera is powered on
             self._powered_on = True
         elif state in (
             "after_power_off",
@@ -2114,6 +2340,7 @@ class PowerOn(w.ActButton):
         if ok:
             g.clog.info("Powered on SDSU")
             _apply_state(g, "after_power_on")
+            yield refresh_run_number(g, wait_for_idle=True)
         return ok
 
 
@@ -2182,6 +2409,7 @@ class SetupAll(w.ActButton):
 
         g.clog.info("Initialise complete")
         _apply_state(g, "after_power_on")
+        yield refresh_run_number(g, wait_for_idle=True)
         return True
 
 
@@ -2300,12 +2528,21 @@ class StartRun(w.ActButton):
             return False
 
         g.clog.info("Application posted to servers")
+
+        # as in the Java Udriver, the new run's number is one more than that
+        # of the last run, read from the data server before starting
+        observe = getattr(g, "observe", None)
+        last_run = None
+        if observe is not None:
+            last_run = yield tools.get_run_number(g)
+
         ok = yield tools.execCommand(g, "GO")
         if ok:
             g.clog.info("Exposure started")
             _apply_state(g, "after_start_run")
-            if getattr(g, "observe", None) is not None:
-                g.observe.run_monitor.start(nexposures, cycle_time)
+            if observe is not None:
+                observe.set_run_number(None if last_run is None else last_run + 1)
+                observe.run_monitor.start(nexposures, cycle_time)
         return ok
 
 
