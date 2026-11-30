@@ -370,7 +370,7 @@ class IntegerEntry(tk.Entry):
             # If the value is different update appropriately
             # Store new value.
             self._value = newvalue
-            self._variable.set(self.newvalue)
+            self._variable.set(newvalue)
         else:
             # Store new value
             self._value = value
@@ -938,7 +938,7 @@ class FloatEntry(tk.Entry):
             # If the value is different update appropriately
             # Store new value.
             self._value = newvalue
-            self._variable.set(self.newvalue)
+            self._variable.set(newvalue)
             if self.checker:
                 self.checker(*dummy)
         else:
