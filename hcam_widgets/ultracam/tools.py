@@ -654,6 +654,68 @@ def fetchSlidePosition(g):
     return position
 
 
+def _parseRunState(xml_string):
+    """
+    Returns True if a data server ``status`` response says a run is active
+    (``<state server="BUSY">``), False if not (``server="IDLE"``).
+
+    Raises ValueError if the response cannot be interpreted.
+    """
+    try:
+        root = ET.fromstring(xml_string)
+    except ET.ParseError as err:
+        raise ValueError("could not parse status response: {}".format(err))
+    state = root if root.tag == "state" else root.find(".//state")
+    if state is None:
+        raise ValueError("no 'state' element in status response")
+    server = state.get("server")
+    if server == "IDLE":
+        return False
+    if server == "BUSY":
+        return True
+    raise ValueError("unrecognised server state = {!r}".format(server))
+
+
+@inlineCallbacks
+def isRunActive(g, quiet=False):
+    """
+    Asks the data server whether a run is active.
+
+    Sends a GET request to ``HTTP_DATA_SERVER/status``. Only the data server
+    is asked, since the camera server stops a run if it is sent a command.
+    As in the Java Udriver, if the answer cannot be obtained the run is
+    assumed to be active.
+
+    Parameters
+    ----------
+    g : hcam_widgets.globals.Container
+        Container with globals. Required ``cpars`` keys:
+        ``ucam_server_on``, ``http_data_server``.
+    quiet : bool
+        If True, failures are not logged (used when polling).
+
+    Returns
+    -------
+    bool
+        False if the data server reports that it is idle, otherwise True.
+    """
+    if not g.cpars.get("ucam_server_on", False):
+        if not quiet:
+            g.clog.warn("isRunActive: ULTRACAM servers are not active")
+        return True
+
+    url = _serverURL(g, "http_data_server") + "status"
+    try:
+        response = yield deferToThread(requests.get, url, timeout=10)
+        return _parseRunState(response.text.strip())
+    except Exception as err:
+        if not quiet:
+            g.clog.warn(
+                "isRunActive: {}; will assume that a run IS active".format(err)
+            )
+        return True
+
+
 @inlineCallbacks
 def get_run_number(g):
     """

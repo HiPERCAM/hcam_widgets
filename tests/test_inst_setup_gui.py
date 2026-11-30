@@ -59,12 +59,20 @@ DATA_XML = (
 )
 
 
+# Reply to the data server's 'status' request: no run in progress, so a run
+# with a finite number of exposures is seen to finish at the first check
+STATUS_XML = '<?xml version="1.0"?><status><state server="IDLE"/></status>'
+
+
 def _make_handler(xml_body):
-    """Return a request handler that replies with *xml_body* for GET and POST."""
+    """
+    Return a request handler that replies with *xml_body* for GET and POST,
+    except for GET /status, which gets STATUS_XML.
+    """
 
     class _Handler(BaseHTTPRequestHandler):
         def _send_xml(self):
-            body = xml_body.encode()
+            body = (STATUS_XML if self.path == "/status" else xml_body).encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/xml")
             self.send_header("Content-Length", str(len(body)))

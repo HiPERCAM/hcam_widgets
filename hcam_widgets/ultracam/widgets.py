@@ -187,6 +187,10 @@ def _apply_state(g, state):
     # set state on observe panel (if it exists)
     if getattr(g, "observe", None) is not None:
         g.observe.apply_state(state)
+        # stop checking for the end of a run once it has ended (or been
+        # overtaken by a reset etc in expert mode)
+        if state in _RUN_ENDING_STATES:
+            g.observe.run_monitor.stop()
 
     # freeze/unfreeze ipars if it exists
     if getattr(g, "ipars", None) is not None:
@@ -194,6 +198,112 @@ def _apply_state(g, state):
             g.ipars.freeze()
         elif state == "after_stop_run":
             g.ipars.enable()
+
+
+# States after which no run can be in progress
+_RUN_ENDING_STATES = (
+    "after_stop_run",
+    "after_reset_sdsu",
+    "after_reset_pci",
+    "after_setup_server",
+    "after_power_on",
+    "after_power_off",
+)
+
+
+class RunMonitor(object):
+    """
+    Detects the end of a run with a finite number of exposures.
+
+    Such a run stops by itself, so without this the GUI would still think it
+    was running. As in the Java Udriver, the data server is polled to see
+    whether the run is still active, starting shortly before the run is
+    expected to end. When it is no longer active, the ``after_stop_run``
+    state is applied, just as if the Stop button had been pressed.
+
+    Parameters
+    ----------
+    g : hcam_widgets.globals.Container
+        Container with globals.
+    clock : twisted.internet.interfaces.IReactorTime, optional
+        Clock used for scheduling. Defaults to the Twisted reactor; tests
+        can pass a ``twisted.internet.task.Clock``.
+    """
+
+    def __init__(self, g, clock=None):
+        self.g = g
+        if clock is None:
+            from twisted.internet import reactor as clock
+        self.clock = clock
+        self._first_poll = None  # delayed call that starts the polling
+        self._loop = None  # LoopingCall that polls the data server
+
+    @property
+    def active(self):
+        """True if waiting for, or checking for, the end of a run."""
+        return self._first_poll is not None or self._loop is not None
+
+    def start(self, nexposures, cycle_time):
+        """
+        Starts checking for the end of a run, if it has a finite number of
+        exposures.
+
+        Polls every ``max(1, cycle_time)`` seconds, starting
+        ``max(2, nexposures * cycle_time - 60)`` seconds from now, as in the
+        Java Udriver.
+
+        Parameters
+        ----------
+        nexposures : int
+            Number of exposures in the run; -1 (or 0) means unlimited, in
+            which case nothing is done.
+        cycle_time : float
+            Time per exposure, seconds.
+        """
+        self.stop()
+        if nexposures <= 0:
+            return
+        poll_interval = max(1.0, cycle_time)
+        initial_delay = max(2.0, nexposures * cycle_time - 60.0)
+        self._first_poll = self.clock.callLater(
+            initial_delay, self._start_polling, poll_interval
+        )
+        self.g.clog.info(
+            "Will check for the end of the run in {:.0f} s".format(initial_delay)
+        )
+
+    def stop(self):
+        """Stops checking for the end of the run."""
+        if self._first_poll is not None and self._first_poll.active():
+            self._first_poll.cancel()
+        self._first_poll = None
+        if self._loop is not None and self._loop.running:
+            self._loop.stop()
+        self._loop = None
+
+    def _start_polling(self, poll_interval):
+        from twisted.internet.task import LoopingCall
+
+        self._first_poll = None
+        self._loop = LoopingCall(self._poll)
+        self._loop.clock = self.clock
+        self._loop.start(poll_interval, now=True).addErrback(self._failed)
+
+    @inlineCallbacks
+    def _poll(self):
+        active = yield tools.isRunActive(self.g, quiet=True)
+        # the run may have been stopped by hand while waiting for the answer
+        if not active and self._loop is not None:
+            self.g.clog.info("Run has finished")
+            _apply_state(self.g, "after_stop_run")
+
+    def _failed(self, failure):
+        self._loop = None
+        self.g.clog.error(
+            "Stopped checking for the end of the run: {}".format(
+                failure.getErrorMessage()
+            )
+        )
 
 
 # Each ULTRACAM CCD is read out through two outputs, which split the chip
@@ -1819,6 +1929,7 @@ class Observe(tk.LabelFrame):
         self.stopRun.grid(row=2, column=1, padx=2, pady=2)
 
         self._powered_on = False  # True only after camera is powered on
+        self.run_monitor = RunMonitor(get_root(self).globals)
         self.setExpertLevel()
 
     def apply_state(self, state):
@@ -2155,7 +2266,9 @@ class StartRun(w.ActButton):
     Post the current XML application then start an exposure.
 
     Calls ``g.ipars.create_xml()`` to build the XML, posts it to both servers
-    via ``tools.postApp``, then sends the GO command to start the run.
+    via ``tools.postApp``, then sends the GO command to start the run. If
+    the run has a finite number of exposures, ``g.observe.run_monitor``
+    then watches for it to end.
     """
 
     def __init__(self, master, width):
@@ -2176,6 +2289,11 @@ class StartRun(w.ActButton):
             g.clog.warn("create_xml returned None; run not started")
             return False
 
+        # needed to tell when the run will end; the settings are valid, as
+        # create_xml succeeded
+        nexposures = g.ipars.nexp.value()
+        cycle_time = g.ipars.timing()[2]
+
         ok = yield tools.postApp(g, xml_string)
         if not ok:
             g.clog.warn("Failed to post application; run not started")
@@ -2186,6 +2304,8 @@ class StartRun(w.ActButton):
         if ok:
             g.clog.info("Exposure started")
             _apply_state(g, "after_start_run")
+            if getattr(g, "observe", None) is not None:
+                g.observe.run_monitor.start(nexposures, cycle_time)
         return ok
 
 

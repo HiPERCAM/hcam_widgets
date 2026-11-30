@@ -908,3 +908,128 @@ def test_load_rejects_disallowed_binning(gui, tmp_path, ref):
     assert gui.ipars.app.value() == "FullFrame"  # nothing changed
     assert gui.ipars.wframe.xbin.value() == 1 and gui.ipars.wframe.ybin.value() == 1
     assert "allowed binning factors" in gui.clog.messages[-1][1]
+
+
+# ---------------------------------------------------------------------------
+# Detecting the end of runs with a finite number of exposures
+# ---------------------------------------------------------------------------
+
+STATUS = DATA + "status"
+IDLE = '<status><state server="IDLE"/></status>'
+BUSY = '<status><state server="BUSY"/></status>'
+
+
+@pytest.mark.parametrize(
+    "reply, active",
+    [(IDLE, False), (BUSY, True), ('<state server="IDLE"/>', False),
+     ('<state server="ODD"/>', True), ("<status/>", True), ("garbage", True)],
+)
+def test_isRunActive(g, servers, reply, active):
+    servers.replies[STATUS] = reply
+    assert result(tools.isRunActive(g)) is active
+    assert servers.calls == [STATUS]  # only the data server is asked
+
+
+def test_isRunActive_connection_error(g, servers, monkeypatch):
+    def boom(url, **kwargs):
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(servers, "get", boom)
+    assert result(tools.isRunActive(g)) is True
+
+
+@pytest.fixture
+def clock(gui):
+    from twisted.internet.task import Clock
+
+    clock = Clock()
+    gui.observe.run_monitor.clock = clock
+    return clock
+
+
+def _status_polls(servers):
+    return servers.calls.count(STATUS)
+
+
+def _start_run(gui, nexposures):
+    """Power on, choose a run type and press Start."""
+    uw._apply_state(gui, "after_power_on")
+    _select_runtype(gui, "data")
+    gui.ipars.nexp.set(nexposures)
+    assert result(gui.observe.startRun.act()) is True
+    assert _enabled(gui.observe.stopRun)
+
+
+def test_finite_run_ends_by_itself(gui, servers, clock):
+    gui.ipars.expose.set(1000)  # ~1 s cycle time
+    cycle = gui.ipars.timing()[2]
+    _start_run(gui, 5)
+    monitor = gui.observe.run_monitor
+    assert monitor.active
+
+    # first check at max(2 s, 5 * cycle - 60 s) = 2 s
+    servers.replies[STATUS] = BUSY
+    clock.advance(1.9)
+    assert _status_polls(servers) == 0
+    clock.advance(0.1)
+    assert _status_polls(servers) == 1
+    assert _enabled(gui.observe.stopRun)
+
+    # then every max(1 s, cycle)
+    servers.replies[STATUS] = IDLE
+    clock.advance(max(1.0, cycle))
+    assert _status_polls(servers) == 2
+    assert not monitor.active
+    assert not _enabled(gui.observe.stopRun)
+    assert ("info", "Run has finished") in gui.clog.messages
+
+    # and no more checks
+    clock.advance(100)
+    assert _status_polls(servers) == 2
+
+
+def test_long_run_first_check_a_minute_before_end(gui, servers, clock):
+    gui.ipars.expose.set(1000)
+    cycle = gui.ipars.timing()[2]
+    _start_run(gui, 1000)
+    servers.replies[STATUS] = BUSY
+    clock.advance(1000 * cycle - 60 - 0.5)
+    assert _status_polls(servers) == 0
+    clock.advance(1.0)
+    assert _status_polls(servers) == 1
+
+
+def test_unlimited_run_not_monitored(gui, servers, clock):
+    _start_run(gui, -1)
+    assert not gui.observe.run_monitor.active
+    clock.advance(1000)
+    assert _status_polls(servers) == 0
+
+
+def test_stop_button_ends_monitoring(gui, servers, clock):
+    _start_run(gui, 5)
+    assert result(gui.observe.stopRun.act()) is True
+    assert not gui.observe.run_monitor.active
+    clock.advance(1000)
+    assert _status_polls(servers) == 0
+
+
+def test_reset_ends_monitoring(gui, servers, clock):
+    # e.g. a reset in expert mode during the run; a later IDLE reply must not
+    # put the buttons into the 'after_stop_run' state
+    _start_run(gui, 5)
+    uw._apply_state(gui, "after_reset_sdsu")
+    servers.replies[STATUS] = IDLE
+    clock.advance(1000)
+    assert _status_polls(servers) == 0
+    assert _enabled(gui.setup.resetPCI)
+
+
+def test_server_errors_treated_as_still_running(gui, servers, clock):
+    _start_run(gui, 5)
+    servers.replies[STATUS] = "garbage"
+    clock.advance(2.0)
+    clock.advance(10.0)
+    assert _status_polls(servers) > 1
+    assert gui.observe.run_monitor.active
+    assert _enabled(gui.observe.stopRun)
