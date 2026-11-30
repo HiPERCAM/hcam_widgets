@@ -196,6 +196,67 @@ def _apply_state(g, state):
             g.ipars.enable()
 
 
+# Each ULTRACAM CCD is read out through two outputs, which split the chip
+# between columns 512 and 513. Windows are synchronised relative to this
+# boundary (and the same row boundary in y) so that binned windows line up
+# with a binned full frame with no gap in the middle of the chip.
+_SYNC_REF = 512
+
+
+def _sync_start(start, binning, vmin, vmax):
+    """
+    Returns ``start`` shifted to the nearest position at which the binned
+    pixels end at ``_SYNC_REF`` and start at ``_SYNC_REF + 1``, keeping it
+    within ``vmin`` to ``vmax``. A direct translation of the Java Udriver's
+    ``_syncStart``.
+    """
+    # Java's Math.round rounds halves up, unlike Python's round()
+    n = int(math.floor((_SYNC_REF + 1 - start) / binning + 0.5))
+    start = _SYNC_REF + 1 - binning * n
+    if start < vmin:
+        start += binning
+    if start > vmax:
+        start -= binning
+    return start
+
+
+class UcamWinPairs(w.WinPairs):
+    """
+    Window pairs with the ULTRACAM rules for synchronisation and overlap,
+    following the Java Udriver:
+
+    - windows are synchronised relative to the boundary between columns
+      (and rows) 512 and 513, rather than to pixel 1;
+    - no pair may overlap any other pair in y.
+    """
+
+    def _is_synced(self, xsl, xsr, ys, xbin, ybin):
+        ref = _SYNC_REF + 1
+        return (
+            (ref - xsl) % xbin == 0
+            and (ref - xsr) % xbin == 0
+            and (ref - ys) % ybin == 0
+        )
+
+    def _synced_starts(self, xsl, xsr, ys, xbin, ybin):
+        return (
+            _sync_start(xsl, xbin, 1, 512),
+            _sync_start(xsr, xbin, 513, 1024),
+            _sync_start(ys, ybin, 1, 1024),
+        )
+
+    def _overlapping_pairs(self, npair):
+        bad = []
+        for i in range(1, npair):
+            ys_i, ny_i = self.ys[i].value(), self.ny[i].value()
+            for j in range(i):
+                ys_j, ny_j = self.ys[j].value(), self.ny[j].value()
+                if ys_i < ys_j + ny_j and ys_i + ny_i > ys_j:
+                    bad.append(i)
+                    break
+        return bad
+
+
 # LabelFrames to hold widgets together in one place.
 # Also used to handle enabling/disabling groups of widgets when the state changes.
 class InstPars(tk.LabelFrame):
@@ -282,7 +343,7 @@ class InstPars(tk.LabelFrame):
         ny = (50, 50, 50)
         xbfac = (1, 2, 3, 4, 5, 6, 7, 8)
         ybfac = (1, 2, 3, 4, 5, 6, 7, 8)
-        self.wframe = w.WinPairs(
+        self.wframe = UcamWinPairs(
             rhs,
             xsl,
             xslmin,
@@ -803,7 +864,9 @@ class InstPars(tk.LabelFrame):
         if not self._frozen:
             self._apply_mode_rules()
 
-        status = self.wframe.check()
+        # The window pairs are not used in full frame mode, so they are not
+        # checked (as in the Java Udriver, where there are then no windows)
+        status = True if self.isFF else self.wframe.check()
         for widget in (self.expose, self.expose_frac, self.nexp, self.nblue):
             if widget.ok():
                 widget.config(bg=g.COL["main"])

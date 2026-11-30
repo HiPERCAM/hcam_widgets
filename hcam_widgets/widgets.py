@@ -2421,11 +2421,7 @@ class WinPairs(tk.Frame):
             # to enable / disable the sync button and we don't want it to be
             # enabled just because xs or ys are not set.
             perform_check = all([param is not None for param in (xsl, xsr, ys, nx, ny)])
-            if perform_check and (
-                (xsl - 1) % xbin != 0
-                or (xsr - 1025) % xbin != 0
-                or (ys - 1) % ybin != 0
-            ):
+            if perform_check and not self._is_synced(xsl, xsr, ys, xbin, ybin):
                 synced = False
 
             # Range checks
@@ -2441,19 +2437,12 @@ class WinPairs(tk.Frame):
                 ysw.config(bg=g.COL["error"])
                 status = False
 
-        # Pair overlap checks. Compare one pair with the next one in the
-        # same quadrant (if there is one). Only bother if we have survived
-        # so far, which saves a lot of checks
+        # Pair overlap checks. Only bother if we have survived so far, which
+        # saves a lot of checks
         if status:
-            for index in range(npair - 2):
-                ys1 = self.ys[index].value()
-                ny1 = self.ny[index].value()
-
-                ysw2 = self.ys[index + 2]
-                ys2 = ysw2.value()
-                if ys1 + ny1 > ys2:
-                    ysw2.config(bg=g.COL["error"])
-                    status = False
+            for index in self._overlapping_pairs(npair):
+                self.ys[index].config(bg=g.COL["error"])
+                status = False
 
         if synced:
             self.sbutt.config(bg=g.COL["main"])
@@ -2473,25 +2462,58 @@ class WinPairs(tk.Frame):
         binning factors == 1.
         """
 
-        # needs some mods for ultracam ??
         xbin = self.xbin.value()
         ybin = self.ybin.value()
-        n = 0
-        for xsl, xsr, ys, nx, ny in self:
-            if xbin > 1:
-                xsl = xbin * ((xsl - 1) // xbin) + 1
-                self.xsl[n].set(xsl)
-                xsr = xbin * ((xsr - 1025) // xbin) + 1025
-                self.xsr[n].set(xsr)
+        for n, (xsl, xsr, ys, nx, ny) in enumerate(self):
+            xsl, xsr, ys = self._synced_starts(xsl, xsr, ys, xbin, ybin)
+            self.xsl[n].set(xsl)
+            self.xsr[n].set(xsr)
+            self.ys[n].set(ys)
 
-            if ybin > 1:
-                ys = ybin * ((ys - 1) // ybin) + 1
-                self.ys[n].set(ys)
-
-            n += 1
         g = get_root(self).globals
         self.sbutt.config(bg=g.COL["main"])
         self.sbutt.config(state="disable")
+
+    # The next three methods hold the detector-specific rules. The defaults
+    # are for HiPERCAM-style pairs (synchronised relative to pixel 1 for the
+    # left windows and pixel 1025 for the right windows; pairs alternate
+    # between two quadrants). Subclasses can override them.
+
+    def _is_synced(self, xsl, xsr, ys, xbin, ybin):
+        """
+        Returns True if a pair with these start pixels is synchronised, i.e.
+        consistent with binning the whole CCD by the same factors.
+        """
+        return (
+            (xsl - 1) % xbin == 0 and (xsr - 1025) % xbin == 0 and (ys - 1) % ybin == 0
+        )
+
+    def _synced_starts(self, xsl, xsr, ys, xbin, ybin):
+        """
+        Returns ``(xsl, xsr, ys)`` shifted downwards so that the pair is
+        synchronised (see :meth:`_is_synced`).
+        """
+        if xbin > 1:
+            xsl = xbin * ((xsl - 1) // xbin) + 1
+            xsr = xbin * ((xsr - 1025) // xbin) + 1025
+        if ybin > 1:
+            ys = ybin * ((ys - 1) // ybin) + 1
+        return xsl, xsr, ys
+
+    def _overlapping_pairs(self, npair):
+        """
+        Returns the indices of pairs which overlap a previous pair in y.
+        Each pair is compared with the next one in the same quadrant (two
+        along), if there is one.
+        """
+        bad = []
+        for index in range(npair - 2):
+            ys1 = self.ys[index].value()
+            ny1 = self.ny[index].value()
+            ys2 = self.ys[index + 2].value()
+            if ys1 + ny1 > ys2:
+                bad.append(index + 2)
+        return bad
 
     def freeze(self):
         """

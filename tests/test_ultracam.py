@@ -707,3 +707,121 @@ def test_drift_timing_matches_java(gui):
     ) / 1.0e6
 
     assert ipars.timing()[2] == pytest.approx(cycle)
+
+
+# ---------------------------------------------------------------------------
+# Window pairs: ULTRACAM overlap and synchronisation rules
+# ---------------------------------------------------------------------------
+
+
+def _set_pairs(wframe, pairs):
+    for n, (xsl, xsr, ys, nx, ny) in enumerate(pairs):
+        wframe.xsl[n].set(xsl)
+        wframe.xsr[n].set(xsr)
+        wframe.ys[n].set(ys)
+        wframe.nx[n].set(nx)
+        wframe.ny[n].set(ny)
+
+
+def _is_error(gui, widget):
+    return widget.cget("bg") == gui.COL["error"]
+
+
+def test_ultracam_uses_ucam_winpairs(gui):
+    assert isinstance(gui.ipars.wframe, uw.UcamWinPairs)
+
+
+@pytest.mark.parametrize("npairs", [2, 3])
+def test_adjacent_pairs_overlap(gui, npairs):
+    ipars = gui.ipars
+    _set_mode(ipars, "Windows", False, False, npairs)
+    pairs = [(101, 601, 1, 50, 50), (101, 601, 30, 50, 50), (101, 601, 401, 50, 50)]
+    _set_pairs(ipars.wframe, pairs[:npairs])
+    assert ipars.check() is False
+    assert _is_error(gui, ipars.wframe.ys[1])
+
+
+def test_first_and_third_pairs_overlap(gui):
+    ipars = gui.ipars
+    _set_mode(ipars, "Windows", False, False, 3)
+    _set_pairs(
+        ipars.wframe,
+        [(101, 601, 1, 50, 50), (101, 601, 401, 50, 50), (101, 601, 40, 50, 50)],
+    )
+    assert ipars.check() is False
+    assert _is_error(gui, ipars.wframe.ys[2])
+    assert not _is_error(gui, ipars.wframe.ys[1])
+
+
+def test_pairs_need_not_be_in_order(gui):
+    # Java only forbids overlaps, not descending ystart
+    ipars = gui.ipars
+    _set_mode(ipars, "Windows", False, False, 2)
+    _set_pairs(ipars.wframe, [(101, 601, 501, 50, 50), (101, 601, 1, 50, 50)])
+    assert ipars.check() is True
+
+
+def test_touching_pairs_do_not_overlap(gui):
+    ipars = gui.ipars
+    _set_mode(ipars, "Windows", False, False, 2)
+    _set_pairs(ipars.wframe, [(101, 601, 1, 50, 50), (101, 601, 51, 50, 50)])
+    assert ipars.check() is True
+
+
+@pytest.mark.parametrize(
+    "start, binning, vmin, vmax, expected",
+    [
+        (1, 3, 1, 512, 3),  # 513 - 3*171 = 0 < 1, so moved up a bin
+        (600, 3, 513, 1024, 600),  # already synchronised
+        (508, 2, 1, 512, 507),  # n = 2.5 rounds up, as Java's Math.round
+        (100, 1, 1, 512, 100),  # unbinned: unchanged
+        (1024, 8, 513, 1024, 1017),
+    ],
+)
+def test_sync_start(start, binning, vmin, vmax, expected):
+    assert uw._sync_start(start, binning, vmin, vmax) == expected
+
+
+def test_sync_relative_to_chip_centre(gui):
+    ipars = gui.ipars
+    wframe = ipars.wframe
+    _set_mode(ipars, "Windows", False, False, 1)
+    wframe.xbin.set(3)
+    wframe.ybin.set(3)
+    _set_pairs(wframe, [(1, 601, 1, 48, 48)])
+    # (1, 601, 1) is synchronised relative to pixel 1, but not to 512/513
+    assert ipars.check() is True
+    assert str(wframe.sbutt["state"]) == "normal"
+
+    wframe.sync()
+    assert wframe.params(0)[:3] == (3, 600, 3)
+    assert ipars.check() is True
+    assert str(wframe.sbutt["state"]) == "disabled"
+
+
+def test_base_winpairs_rules_unchanged(gui):
+    """The default (HiPERCAM-style) rules, still used by ULTRASPEC."""
+    from hcam_widgets import widgets as w
+
+    root = gui.ipars.winfo_toplevel()
+    pairs = w.WinPairs(
+        root, (1, 1, 1), (1, 1, 1), (1024,) * 3, (1025,) * 3, (1025,) * 3,
+        (2048,) * 3, (1, 101, 201), (1, 1, 1), (512,) * 3, (40,) * 3, (40,) * 3,
+        (1, 2, 3), (1, 2, 3), None,
+    )
+    assert pairs._is_synced(1, 1025, 1, 3, 3)
+    assert not pairs._is_synced(3, 1025, 1, 3, 3)
+    assert pairs._synced_starts(5, 1030, 8, 3, 3) == (4, 1028, 7)
+    assert pairs._synced_starts(5, 1030, 8, 1, 1) == (5, 1030, 8)
+    # only compares each pair with the one two along
+    _set_pairs(pairs, [(1, 1025, 1, 40, 40), (1, 1025, 20, 40, 40), (1, 1025, 30, 40, 40)])
+    assert pairs._overlapping_pairs(3) == [2]
+
+
+def test_full_frame_ignores_windows(gui):
+    """Unused window pairs must not stop a full frame application being made."""
+    ipars = gui.ipars
+    _set_mode(ipars, "FullFrame", True, False, 0)
+    ipars.wframe.xbin.set(3)  # the default windows have nx = 50
+    assert ipars.check() is True
+    assert result(ipars.create_xml()) is not None
