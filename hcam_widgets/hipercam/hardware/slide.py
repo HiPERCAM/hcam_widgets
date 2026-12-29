@@ -133,6 +133,7 @@ class SlideFrame(tk.LabelFrame, Mimic):
         self.unblock.grid(row=1, column=2)
         self.goto.grid(row=1, column=0)
         self.gval.grid(row=1, column=1)
+        self.stop.grid(row=2, column=0)
 
         # set others according to expertlevel
         self.setExpertLevel()
@@ -204,11 +205,7 @@ class SlideFrame(tk.LabelFrame, Mimic):
         self.canvas.draw()
 
     def setExpertLevel(self):
-        """
-        Modifies widget according to expertise level, which in this
-        case is just matter of hiding or revealing the LED option
-        and changing the lower limit on the exposure button.
-        """
+        """Show or hide advanced slide controls without hiding stop."""
         g = get_root(self).globals
         level = g.cpars["expert_level"]
         if level == 0:
@@ -216,9 +213,7 @@ class SlideFrame(tk.LabelFrame, Mimic):
             self.enable.grid_forget()
             self.disable.grid_forget()
             self.restore.grid_forget()
-            self.stop.grid_forget()
         else:
-            self.stop.grid(row=2, column=0)
             self.disable.grid(row=2, column=1)
             self.enable.grid(row=2, column=2)
             self.reset.grid(row=3, column=0)
@@ -286,6 +281,10 @@ class SlideFrame(tk.LabelFrame, Mimic):
             targ = telemetry["position"]["target"]
 
         state = telemetry["state"]
+        move_state = tk.DISABLED if "moving" in state["stage"] else tk.NORMAL
+        for button in (self.block, self.unblock, self.goto):
+            button.config(state=move_state)
+
         if "error" in state["connection"] or "offline" in state["connection"]:
             self.connect.config(
                 command=lambda: self.action("connection.connect"), text="conn"

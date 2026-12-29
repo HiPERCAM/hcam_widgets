@@ -24,6 +24,10 @@ Tkinter Widgets for HiPerCAM tools
 plan and carry out HiPERCAM observations. The idea is to create a lightweight and easily-installed
 collection of common widgets. It is compatible with Python2 and Python3.
 
+The HiPERCAM focal plane slide panel shows ``stop`` at every expert level.
+While the slide reports that it is moving, the panel disables ``block``,
+``unblock`` and ``goto``.
+
 Installation
 ------------
 
