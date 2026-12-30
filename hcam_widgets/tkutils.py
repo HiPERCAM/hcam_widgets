@@ -62,6 +62,7 @@ def addStyle(w):
     # Default colours. Note there is a difference between
     # specifying 'background' with a capital B or lowercase b
     w.option_add("*background", g.COL["main"])
+    w.option_add("*foreground", g.COL["text"])
     w.option_add("*HighlightBackground", g.COL["main"])
     w.config(background=g.COL["main"])
 
