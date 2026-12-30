@@ -24,6 +24,16 @@ Tkinter Widgets for HiPerCAM tools
 plan and carry out HiPERCAM observations. The idea is to create a lightweight and easily-installed
 collection of common widgets. It is compatible with Python2 and Python3.
 
+HiPERCAM drift mode
+-------------------
+
+With the cursor in the ``ny`` field, press **Ctrl+Page Up** or **Ctrl+Page Down**
+to step to the next larger or smaller "magic" window height. These heights
+minimise the extra vertical clocks (pipe-shift) relative to neighbouring
+heights at the current Y binning. Only heights that fit at the current
+Y start are offered. For example, at 1x1 binning and ``ys = 1``, stepping
+up from 100 rows selects 104 rows, which needs no pipe-shift.
+
 Installation
 ------------
 
