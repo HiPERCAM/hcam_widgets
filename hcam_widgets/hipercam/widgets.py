@@ -116,6 +116,25 @@ class ExposureMultiplier(tk.LabelFrame):
             widget.set_bind()
 
 
+def _drift_pipe_shift(ny):
+    """Return the extra storage rows clocked for an unbinned window height."""
+    pnwin = int(((pars.FFY / ny) + 1) / 2)
+    return pars.FFY - (2 * pnwin - 1) * ny
+
+
+def _magic_heights(ybin):
+    """Find pipe-shift troughs on the grid of binned window heights."""
+    heights = range(ybin, pars.FFY + 1, ybin)
+    shifts = [_drift_pipe_shift(ny) for ny in heights]
+    # Require a rise after the minimum. A cut-off at the edge of a
+    # window must not turn an arbitrary height into a magic number.
+    return [
+        heights[i]
+        for i in range(len(shifts) - 1)
+        if (i == 0 or shifts[i] < shifts[i - 1]) and shifts[i] < shifts[i + 1]
+    ]
+
+
 class InstPars(tk.LabelFrame):
     """
     Instrument parameters block.
@@ -262,6 +281,9 @@ class InstPars(tk.LabelFrame):
             ybfac,
             self.check,
         )
+        ny = self.drift_frame.ny[0]
+        ny.bind("<Control-Prior>", lambda event: self._step_magic_height(1))
+        ny.bind("<Control-Next>", lambda event: self._step_magic_height(-1))
 
         # window frame for quads
         # xstart on LHS
@@ -418,6 +440,25 @@ class InstPars(tk.LabelFrame):
 
             self.dummyLab.grid(row=5, column=0, sticky=tk.W)
             self.dummy.grid(row=5, column=1, columnspan=2, pady=2, sticky=tk.W)
+
+    def _step_magic_height(self, direction):
+        """Step ny to the next larger (+1) or smaller (-1) magic height."""
+        frame = self.drift_frame
+        ny, ys = frame.ny[0], frame.ys[0]
+        if self.frozen or not self.isDrift() or ny["state"] != tk.NORMAL:
+            return "break"
+        current, start = ny.value(), ys.value()
+        if current is None or start is None:
+            return "break"
+
+        limit = ys.imax - start + 1
+        heights = _magic_heights(frame.ybin.value())
+        for height in heights[::direction]:
+            if height <= limit and (height - current) * direction > 0:
+                ny.set(height)
+                break
+        # The entry's normal key-release handler will recheck the setup.
+        return "break"
 
     def isDrift(self):
         if self.app.value() == "Drift":
@@ -956,11 +997,7 @@ class InstPars(tk.LabelFrame):
             clear_time = 0.0
 
         if isDriftMode:
-            # for drift mode, we need the number of windows in the pipeline
-            # and the pipeshift
-            nrows = pars.FFY  # number of rows in storage area
-            pnwin = int(((nrows / dny) + 1) / 2)
-            pshift = nrows - (2 * pnwin - 1) * dny
+            pshift = _drift_pipe_shift(dny)
             frame_transfer = (dny + dys) * VCLOCK_FRAME
 
             yshift = [dys * VCLOCK_STORAGE]
